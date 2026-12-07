@@ -43,7 +43,7 @@ jobs:
     steps:
 
       # ==========================================================
-      # 1. Create all short-path directories
+      # 1. Initialize short paths
       # ==========================================================
 
       - name: Initialize short-path build environment
@@ -74,14 +74,10 @@ jobs:
           "TMP=C:\lb\tmp" >> $env:GITHUB_ENV
           "TEMP=C:\lb\tmp" >> $env:GITHUB_ENV
 
-          Write-Host "Short-path environment initialized."
-          Write-Host "Source: C:\lb\src"
-          Write-Host "Temporary: C:\lb\tmp"
-          Write-Host "Stage: C:\lb\stage"
-          Write-Host "Distribution: C:\lb\dist"
+          Write-Host "Short paths initialized."
 
       # ==========================================================
-      # 2. Download upstream directly into C:\lb\src
+      # 2. Fetch upstream source
       # ==========================================================
 
       - name: Download Ladybird upstream source
@@ -136,7 +132,7 @@ jobs:
           Write-Host "Upstream SHA: $sha"
 
       # ==========================================================
-      # 3. MSVC environment
+      # 3. Build environment
       # ==========================================================
 
       - name: Setup MSVC x64
@@ -159,17 +155,15 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $rustVersion = (rustc --version).Trim()
-          $cargoVersion = (cargo --version).Trim()
-
           $versionKey = $rustVersion -replace '[^A-Za-z0-9._-]', '-'
 
           "rust_version=$versionKey" >> $env:GITHUB_OUTPUT
 
           Write-Host $rustVersion
-          Write-Host $cargoVersion
+          cargo --version
 
       # ==========================================================
-      # 4. Install latest official tools
+      # 4. Install build tools
       # ==========================================================
 
       - name: Install latest official build tools
@@ -192,8 +186,6 @@ jobs:
             param([string]$Repository)
 
             $uri = "https://api.github.com/repos/$Repository/releases/latest"
-
-            Write-Host "GitHub Releases API: $uri"
 
             $release = Invoke-RestMethod -Uri $uri -Headers $headers
 
@@ -235,7 +227,7 @@ jobs:
               -Headers $headers
 
             if (-not (Test-Path $Destination)) {
-              throw "Download failed: $($Asset.name)"
+              throw "Download failed."
             }
 
             if ((Get-Item $Destination).Length -le 0) {
@@ -265,9 +257,7 @@ jobs:
             }
           }
 
-          # ------------------------------------------------------
-          # LLVM - Latest stable official release
-          # ------------------------------------------------------
+          # LLVM
 
           $llvmRelease = Get-LatestRelease "llvm/llvm-project"
 
@@ -289,9 +279,7 @@ jobs:
 
           $llvmVersion = $llvmRelease.tag_name -replace '^llvmorg-?', ''
 
-          # ------------------------------------------------------
-          # CMake - Latest stable official release
-          # ------------------------------------------------------
+          # CMake
 
           $cmakeRelease = Get-LatestRelease "Kitware/CMake"
 
@@ -311,9 +299,7 @@ jobs:
             throw "CMake missing."
           }
 
-          # ------------------------------------------------------
-          # Ninja - Latest stable release
-          # ------------------------------------------------------
+          # Ninja
 
           $ninjaRelease = Get-LatestRelease "ninja-build/ninja"
 
@@ -335,9 +321,7 @@ jobs:
             throw "Ninja executable missing."
           }
 
-          # ------------------------------------------------------
-          # NASM - Latest stable official version
-          # ------------------------------------------------------
+          # NASM
 
           $nasmIndex = Invoke-WebRequest `
             -Uri "https://www.nasm.us/pub/nasm/releasebuilds/"
@@ -382,9 +366,7 @@ jobs:
 
           $nasmBin = $nasmExe.Directory.FullName
 
-          # ------------------------------------------------------
-          # pkgconf - Latest stable release
-          # ------------------------------------------------------
+          # pkgconf
 
           $pkgRelease = Get-LatestRelease "pkgconf/pkgconf"
 
@@ -422,9 +404,7 @@ jobs:
             Copy-Item $pkgExePath "$pkgBin\pkg-config.exe" -Force
           }
 
-          # ------------------------------------------------------
           # Inno Setup
-          # ------------------------------------------------------
 
           $innoRelease = Get-LatestRelease "jrsoftware/issrc"
 
@@ -459,9 +439,7 @@ jobs:
             throw "ISCC.exe missing."
           }
 
-          # ------------------------------------------------------
           # sccache
-          # ------------------------------------------------------
 
           $sccacheRelease = Get-LatestRelease "mozilla/sccache"
 
@@ -489,9 +467,7 @@ jobs:
 
           $sccacheBin = $sccacheExe.Directory.FullName
 
-          # ------------------------------------------------------
-          # Configure PATH
-          # ------------------------------------------------------
+          # PATH
 
           $paths = @(
             $llvmBin,
@@ -508,9 +484,7 @@ jobs:
             $env:PATH = "$path;$env:PATH"
           }
 
-          # ------------------------------------------------------
-          # Verify tools
-          # ------------------------------------------------------
+          # Versions
 
           $cmakeVersion = $cmakeRelease.tag_name -replace '^v', ''
           $ninjaVersion = (& ninja --version).Trim()
@@ -540,10 +514,8 @@ jobs:
           pkg-config --version
           sccache --version
 
-          Write-Host "All tools installed."
-
       # ==========================================================
-      # 5. Verify short paths and Windows resource compiler
+      # 5. Verify Windows tools
       # ==========================================================
 
       - name: Verify Windows build tools and short paths
@@ -565,19 +537,18 @@ jobs:
             throw "Microsoft Windows Resource Compiler rc.exe missing."
           }
 
-          $rcPath = $rc.Source
-
-          "CMAKE_MAKE_PROGRAM=$((Get-Command ninja.exe).Source)" >> $env:GITHUB_ENV
-          "CMAKE_RC_COMPILER=$rcPath" >> $env:GITHUB_ENV
-
           Write-Host "Ninja: $((Get-Command ninja.exe).Source)"
-          Write-Host "RC: $rcPath"
+          Write-Host "RC: $($rc.Source)"
           Write-Host "TMP: $env:TMP"
           Write-Host "TEMP: $env:TEMP"
 
           if ($env:TMP -ne "C:\lb\tmp") {
             throw "TMP is not using short path."
           }
+
+          # Important:
+          # Do NOT export CMAKE_RC_COMPILER.
+          # CMake discovers rc.exe from the MSVC environment.
 
       # ==========================================================
       # 6. Restore caches
@@ -587,9 +558,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: C:\lb\cache\vcpkg
-          key: ladybird-vcpkg-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-${{ hashFiles('C:/lb/src/vcpkg.json', 'C:/lb/src/vcpkg-configuration.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ladybird-vcpkg-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             ladybird-vcpkg-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-
+            ladybird-vcpkg-${{ runner.os }}-x64-v3-
 
       - name: Restore Cargo cache
         uses: actions/cache@v4
@@ -608,75 +580,23 @@ jobs:
             ladybird-sccache-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}-
 
       # ==========================================================
-      # 7. Configure official Windows preset
+      # 7. Configure Rust cache
       # ==========================================================
 
-      - name: Configure official Windows Release preset
+      - name: Configure Rust compiler cache
         shell: pwsh
-        working-directory: C:\lb\src
         run: |
           $ErrorActionPreference = "Stop"
-
-          $presetPath = "Meta/CMake/presets/CMakeWindowsPresets.json"
-
-          if (-not (Test-Path $presetPath)) {
-            throw "Official Windows preset missing."
-          }
-
-          $preset = Get-Content $presetPath -Raw |
-            ConvertFrom-Json -AsHashtable
-
-          $release = $preset.configurePresets |
-            Where-Object { $_.name -eq "Release" } |
-            Select-Object -First 1
-
-          if (-not $release) {
-            throw "Official Windows Release preset not found."
-          }
-
-          if (-not $release.cacheVariables) {
-            $release.cacheVariables = @{}
-          }
-
-          $variables = @{
-            BUILD_TESTING = "OFF"
-            ENABLE_COMPILER_EXPLORER_BUILD = "ON"
-            ENABLE_FUZZERS = "OFF"
-            ENABLE_CLANG_PLUGINS = "OFF"
-            LADYBIRD_ENABLE_LTO = "OFF"
-            LADYBIRD_ENABLE_UPDATE_CHECK = "OFF"
-            LAGOM_LINK_POOL_SIZE = "2"
-            CMAKE_MAKE_PROGRAM = "C:/lb/tools/ninja/ninja.exe"
-            CMAKE_RC_COMPILER = $env:CMAKE_RC_COMPILER
-            CMAKE_C_COMPILER_LAUNCHER = "sccache"
-            CMAKE_CXX_COMPILER_LAUNCHER = "sccache"
-          }
-
-          foreach ($entry in $variables.GetEnumerator()) {
-            $release.cacheVariables[$entry.Key] = $entry.Value
-          }
-
-          $json = $preset | ConvertTo-Json -Depth 100
-
-          [System.IO.File]::WriteAllText(
-            (Join-Path (Get-Location) $presetPath),
-            $json,
-            [System.Text.UTF8Encoding]::new($false)
-          )
 
           $sccache = (Get-Command sccache.exe).Source
 
           "RUSTC_WRAPPER=$sccache" >> $env:GITHUB_ENV
 
-          Write-Host "Official Windows preset configured."
-          Write-Host "CMake generator: Ninja"
-          Write-Host "Ninja path: C:\lb\tools\ninja\ninja.exe"
-          Write-Host "Resource compiler: $env:CMAKE_RC_COMPILER"
-          Write-Host "C++ cache: sccache"
-          Write-Host "Rust cache: sccache"
+          Write-Host "Rust compiler cache configured."
+          Write-Host "No CMAKE_RC_COMPILER override will be used."
 
       # ==========================================================
-      # 8. x86-64-v3
+      # 8. Enable x86-64-v3
       # ==========================================================
 
       - name: Enable x86-64-v3 CPU target
@@ -686,41 +606,40 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $path = "Meta/CMake/compile_options.cmake"
+
+          if (-not (Test-Path $path)) {
+            throw "Upstream compile_options.cmake missing."
+          }
+
           $content = Get-Content $path -Raw
 
-          $marker = 'elseif (CMAKE_SYSTEM_PROCESSOR STREQUAL "riscv64")'
+          $oldCxx = "-march=x86-64-v2"
+          $oldRust = "-Ctarget-cpu=x86-64-v2"
 
-          if (-not $content.Contains($marker)) {
-            throw "Upstream CPU configuration changed. Manual review required."
+          $newCxx = "-march=x86-64-v3"
+          $newRust = "-Ctarget-cpu=x86-64-v3"
+
+          if ($content.Contains($oldCxx)) {
+            $content = $content.Replace($oldCxx, $newCxx)
           }
 
-          if (-not $content.Contains("-march=x86-64-v3")) {
-            $replacement = @'
-          elseif (WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
-              add_cxx_compile_options(/clang:-march=x86-64-v3)
-              set(RUSTC_TARGET_CPU_FLAGS -Ctarget-cpu=x86-64-v3)
-          elseif (CMAKE_SYSTEM_PROCESSOR STREQUAL "riscv64")
-          '@
-
-            $content = $content.Replace(
-              $marker,
-              $replacement.TrimStart()
-            )
-
-            [System.IO.File]::WriteAllText(
-              (Join-Path (Get-Location) $path),
-              $content,
-              [System.Text.UTF8Encoding]::new($false)
-            )
+          if ($content.Contains($oldRust)) {
+            $content = $content.Replace($oldRust, $newRust)
           }
 
-          if (-not (Select-String -Path $path -Pattern 'march=x86-64-v3' -Quiet)) {
-            throw "C++ x86-64-v3 configuration failed."
+          if (-not $content.Contains($newCxx)) {
+            throw "Unable to locate upstream x86 CPU C++ target. Review required."
           }
 
-          if (-not (Select-String -Path $path -Pattern 'target-cpu=x86-64-v3' -Quiet)) {
-            throw "Rust x86-64-v3 configuration failed."
+          if (-not $content.Contains($newRust)) {
+            throw "Unable to locate upstream Rust CPU target. Review required."
           }
+
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) $path),
+            $content,
+            [System.Text.UTF8Encoding]::new($false)
+          )
 
           Write-Host "x86-64-v3 enabled."
 
@@ -742,19 +661,22 @@ jobs:
           Write-Host "Vcpkg concurrency: 2"
           Write-Host "Upstream commit: ${{ steps.upstream.outputs.sha }}"
 
-          Write-Host "Ninja version:"
+          Write-Host "Ninja:"
           ninja --version
 
           Write-Host "Resource compiler:"
-          & $env:CMAKE_RC_COMPILER /?
+          rc.exe /?
 
           sccache --zero-stats
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Unable to initialize sccache."
+            Write-Warning "Unable to reset sccache statistics."
           }
 
-          python Meta/ladybird.py build --preset Release --jobs "$jobs"
+          # Official script defaults to Release.
+          # Do not pass an unsupported --preset argument after build.
+
+          python Meta/ladybird.py build --jobs "$jobs"
 
           if ($LASTEXITCODE -ne 0) {
             throw "Official Ladybird build failed."
@@ -763,7 +685,7 @@ jobs:
           Write-Host "Ladybird build completed."
 
       # ==========================================================
-      # 10. Install runtime to short path
+      # 10. Install runtime
       # ==========================================================
 
       - name: Install Ladybird runtime
@@ -779,13 +701,14 @@ jobs:
           New-Item -ItemType Directory -Force `
             -Path C:\lb\stage | Out-Null
 
-          $env:LADYBIRD_SOURCE_DIR = "C:\lb\src"
-          $env:LADYBIRD_MAIN_SOURCE_DIR = "C:\lb\src"
+          if (-not (Test-Path "Build/release")) {
+            throw "Build/release directory missing."
+          }
 
           cmake --install "Build/release" `
             --prefix "C:\lb\stage" `
             --component ladybird_Runtime `
-            --config RelWithDebInfo
+            --config Release
 
           if ($LASTEXITCODE -ne 0) {
             throw "Runtime installation failed."
@@ -798,7 +721,7 @@ jobs:
           Write-Host "Runtime installed to C:\lb\stage"
 
       # ==========================================================
-      # 11. Runtime package audit
+      # 11. Runtime audit
       # ==========================================================
 
       - name: Audit runtime package
@@ -827,6 +750,10 @@ jobs:
             } |
             Remove-Item -Force
 
+          if (-not (Test-Path "$stage\bin\ladybird.exe")) {
+            throw "ladybird.exe missing."
+          }
+
           $executables = @(
             Get-ChildItem $stage -Filter "*.exe" -File -Recurse
           )
@@ -834,10 +761,6 @@ jobs:
           $libraries = @(
             Get-ChildItem $stage -Filter "*.dll" -File -Recurse
           )
-
-          if (-not (Test-Path "$stage\bin\ladybird.exe")) {
-            throw "ladybird.exe missing."
-          }
 
           if ($executables.Count -lt 1) {
             throw "No runtime EXE files found."
@@ -938,7 +861,7 @@ jobs:
           }
 
       # ==========================================================
-      # 13. Create portable ZIP in short path
+      # 13. Portable ZIP
       # ==========================================================
 
       - name: Create Portable ZIP
@@ -974,7 +897,7 @@ jobs:
           Write-Host "Size: $((Get-Item $zip).Length) bytes"
 
       # ==========================================================
-      # 14. Create Inno Setup EXE in short path
+      # 14. Inno Setup installer
       # ==========================================================
 
       - name: Create 64-bit Inno Setup installer
@@ -1060,7 +983,7 @@ jobs:
           Write-Host "Size: $((Get-Item $setup).Length) bytes"
 
       # ==========================================================
-      # 15. Final package audit and SHA512
+      # 15. Final package verification
       # ==========================================================
 
       - name: Verify final packages and generate SHA512
@@ -1075,6 +998,10 @@ jobs:
             "$dist\Ladybird Windows Setup.exe"
           )
 
+          $sumFile = "C:\lb\SHA512SUMS.txt"
+
+          Remove-Item $sumFile -Force -ErrorAction SilentlyContinue
+
           foreach ($file in $files) {
             if (-not (Test-Path $file)) {
               throw "Package missing: $file"
@@ -1086,16 +1013,12 @@ jobs:
 
             $hash = (Get-FileHash $file -Algorithm SHA512).Hash
 
+            "$hash  $([System.IO.Path]::GetFileName($file))" |
+              Add-Content $sumFile
+
             Write-Host "$file"
             Write-Host "SHA512: $hash"
           }
-
-          Get-ChildItem $dist -File |
-            ForEach-Object {
-              $hash = (Get-FileHash $_.FullName -Algorithm SHA512).Hash
-              "$hash  $($_.Name)" |
-                Add-Content "C:\lb\SHA512SUMS.txt"
-            }
 
           Write-Host "Final package verification completed."
 
@@ -1108,13 +1031,25 @@ jobs:
         shell: pwsh
         run: |
           if (Get-Command sccache -ErrorAction SilentlyContinue) {
-            sccache --show-stats
-            sccache --stop-server
+            try {
+              sccache --show-stats
+            }
+            catch {
+              Write-Warning "sccache statistics unavailable."
+            }
+
+            try {
+              sccache --stop-server
+            }
+            catch {
+              Write-Warning "sccache server was not running."
+            }
           }
 
+          exit 0
+
       # ==========================================================
-      # 17. Copy finished packages to artifact upload directory
-      #     Build and packaging remain entirely under C:\lb
+      # 17. Prepare artifact upload
       # ==========================================================
 
       - name: Prepare GitHub artifacts
