@@ -1,0 +1,931 @@
+name: Build Ladybird Windows x64
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream Ladybird branch, tag, or commit SHA"
+        required: true
+        default: "master"
+        type: string
+      publish_release:
+        description: "Publish GitHub Release (master only)"
+        required: true
+        default: false
+        type: boolean
+
+  schedule:
+    - cron: "0 4,16 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ladybird-windows-x64
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Windows x64 x86-64-v3
+    runs-on: windows-2025
+    timeout-minutes: 360
+
+    steps:
+      # ------------------------------------------------------------
+      # 1. Checkout workflow repository and selected upstream source
+      # ------------------------------------------------------------
+
+      - name: Checkout build repository
+        uses: actions/checkout@v4
+
+      - name: Checkout Ladybird upstream
+        uses: actions/checkout@v4
+        with:
+          repository: LadybirdBrowser/ladybird
+          ref: ${{ github.event_name == 'schedule' && 'master' || inputs.ref }}
+          path: ladybird
+          fetch-depth: 0
+
+      - name: Record upstream commit
+        id: upstream
+        shell: pwsh
+        working-directory: ladybird
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $sha = (git rev-parse HEAD).Trim()
+          $short = $sha.Substring(0, 12)
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Unable to determine upstream commit."
+          }
+
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+          "short=$short" >> $env:GITHUB_OUTPUT
+
+          Write-Host "Upstream commit: $sha"
+
+      # ------------------------------------------------------------
+      # 2. Prepare official Visual Studio environment
+      # ------------------------------------------------------------
+
+      - name: Setup MSVC x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Setup latest stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Record Rust version
+        id: rust
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $rustVersion = (rustc --version).Trim()
+          $cargoVersion = (cargo --version).Trim()
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Rust toolchain is unavailable."
+          }
+
+          "rust_version=$rustVersion" >> $env:GITHUB_OUTPUT
+
+          Write-Host $rustVersion
+          Write-Host $cargoVersion
+
+      # ------------------------------------------------------------
+      # 3. Install latest stable tools from official sources
+      #    No Chocolatey, no fixed version numbers
+      # ------------------------------------------------------------
+
+      - name: Install latest official build tools
+        id: tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $toolsRoot = "C:\Tools"
+          $downloadRoot = "$env:RUNNER_TEMP\ladybird-tools"
+
+          New-Item -ItemType Directory -Force -Path $toolsRoot | Out-Null
+          New-Item -ItemType Directory -Force -Path $downloadRoot | Out-Null
+
+          $headers = @{
+            "User-Agent" = "Ladybird-Windows-Build"
+            "Accept" = "application/vnd.github+json"
+          }
+
+          function Get-LatestRelease {
+            param(
+              [string]$Repository
+            )
+
+            $uri = "https://api.github.com/repos/$Repository/releases/latest"
+            $release = Invoke-RestMethod -Uri $uri -Headers $headers
+
+            if ($release.draft -or $release.prerelease) {
+              throw "Latest release for $Repository is not a stable release."
+            }
+
+            return $release
+          }
+
+          function Get-ReleaseAsset {
+            param(
+              [object]$Release,
+              [string]$Pattern
+            )
+
+            $asset = $Release.assets |
+              Where-Object { $_.name -match $Pattern } |
+              Select-Object -First 1
+
+            if (-not $asset) {
+              throw "No matching asset '$Pattern' in release $($Release.tag_name)."
+            }
+
+            return $asset
+          }
+
+          function Download-Asset {
+            param(
+              [object]$Asset,
+              [string]$Destination
+            )
+
+            Write-Host "Downloading $($Asset.name)"
+            Invoke-WebRequest -Uri $Asset.browser_download_url `
+              -OutFile $Destination `
+              -Headers $headers
+
+            if (-not (Test-Path $Destination)) {
+              throw "Download failed: $($Asset.name)"
+            }
+
+            if ((Get-Item $Destination).Length -le 0) {
+              throw "Downloaded file is empty: $($Asset.name)"
+            }
+
+            return $Destination
+          }
+
+          function Install-Msi {
+            param(
+              [string]$Path
+            )
+
+            $process = Start-Process -FilePath "msiexec.exe" `
+              -ArgumentList @("/i", "`"$Path`"", "/qn", "/norestart") `
+              -Wait -PassThru
+
+            if ($process.ExitCode -notin @(0, 3010)) {
+              throw "MSI installation failed: $Path (exit $($process.ExitCode))"
+            }
+          }
+
+          # LLVM / clang-cl
+          $llvmRelease = Get-LatestRelease "llvm/llvm-project"
+          $llvmAsset = Get-ReleaseAsset $llvmRelease '^LLVM-.*-win64\.msi$'
+          $llvmMsi = Download-Asset $llvmAsset "$downloadRoot\llvm.msi"
+
+          Install-Msi $llvmMsi
+
+          $llvmBin = "C:\Program Files\LLVM\bin"
+
+          if (-not (Test-Path "$llvmBin\clang-cl.exe")) {
+            throw "clang-cl.exe was not installed."
+          }
+
+          # CMake
+          $cmakeRelease = Get-LatestRelease "Kitware/CMake"
+          $cmakeAsset = Get-ReleaseAsset $cmakeRelease '^cmake-.*-windows-x86_64\.msi$'
+          $cmakeMsi = Download-Asset $cmakeAsset "$downloadRoot\cmake.msi"
+
+          Install-Msi $cmakeMsi
+
+          $cmakeBin = "C:\Program Files\CMake\bin"
+
+          if (-not (Test-Path "$cmakeBin\cmake.exe")) {
+            throw "CMake was not installed."
+          }
+
+          # Ninja
+          $ninjaRelease = Get-LatestRelease "ninja-build/ninja"
+          $ninjaAsset = Get-ReleaseAsset $ninjaRelease '^ninja-win\.zip$'
+          $ninjaZip = Download-Asset $ninjaAsset "$downloadRoot\ninja.zip"
+
+          $ninjaDir = "$toolsRoot\ninja"
+          New-Item -ItemType Directory -Force -Path $ninjaDir | Out-Null
+          Expand-Archive -Path $ninjaZip -DestinationPath $ninjaDir -Force
+
+          if (-not (Test-Path "$ninjaDir\ninja.exe")) {
+            throw "ninja.exe was not found."
+          }
+
+          # NASM: official NASM releasebuilds directory
+          $nasmIndex = Invoke-WebRequest `
+            -Uri "https://www.nasm.us/pub/nasm/releasebuilds/"
+
+          $nasmVersions = [regex]::Matches(
+            $nasmIndex.Content,
+            'href="(?<version>\d+(?:\.\d+){1,2})/"'
+          ) | ForEach-Object {
+            $_.Groups["version"].Value
+          } | Sort-Object { [version]$_ } -Descending
+
+          if (-not $nasmVersions) {
+            throw "Unable to find a stable NASM version."
+          }
+
+          $nasmVersion = $nasmVersions[0]
+          $nasmUrl = "https://www.nasm.us/pub/nasm/releasebuilds/$nasmVersion/win64/nasm-$nasmVersion-win64.zip"
+          $nasmZip = "$downloadRoot\nasm.zip"
+
+          Invoke-WebRequest -Uri $nasmUrl -OutFile $nasmZip
+
+          $nasmDir = "$toolsRoot\nasm"
+          New-Item -ItemType Directory -Force -Path $nasmDir | Out-Null
+          Expand-Archive -Path $nasmZip -DestinationPath $nasmDir -Force
+
+          $nasmExe = Get-ChildItem $nasmDir -Filter nasm.exe -Recurse |
+            Select-Object -First 1
+
+          if (-not $nasmExe) {
+            throw "nasm.exe was not found."
+          }
+
+          $nasmBin = $nasmExe.Directory.FullName
+
+          # pkgconf: pkg-config-compatible implementation
+          $pkgRelease = Get-LatestRelease "pkgconf/pkgconf"
+          $pkgAsset = Get-ReleaseAsset $pkgRelease '^pkgconf-x64-.*\.msi$'
+          $pkgMsi = Download-Asset $pkgAsset "$downloadRoot\pkgconf.msi"
+
+          Install-Msi $pkgMsi
+
+          $pkgExe = Get-Command pkgconf.exe -ErrorAction SilentlyContinue
+
+          if (-not $pkgExe) {
+            $pkgExe = Get-ChildItem "C:\Program Files" `
+              -Filter pkgconf.exe -Recurse -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+          }
+
+          if (-not $pkgExe) {
+            throw "pkgconf.exe was not found after installation."
+          }
+
+          $pkgBin = Split-Path $pkgExe.Source -Parent
+
+          # Provide the pkg-config executable name expected by build tools.
+          if (-not (Test-Path "$pkgBin\pkg-config.exe")) {
+            Copy-Item "$($pkgExe.Source)" "$pkgBin\pkg-config.exe" -Force
+          }
+
+          # Inno Setup: explicitly require the x64-only installer
+          $innoRelease = Get-LatestRelease "jrsoftware/issrc"
+          $innoAsset = Get-ReleaseAsset $innoRelease '^innosetup-[0-9.]+-x64\.exe$'
+          $innoExe = Download-Asset $innoAsset "$downloadRoot\innosetup-x64.exe"
+
+          $innoDir = "$toolsRoot\InnoSetup"
+          $innoArgs = @(
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/SP-",
+            "/DIR=`"$innoDir`""
+          )
+
+          $innoProcess = Start-Process -FilePath $innoExe `
+            -ArgumentList $innoArgs -Wait -PassThru
+
+          if ($innoProcess.ExitCode -ne 0) {
+            throw "Inno Setup installation failed."
+          }
+
+          if (-not (Test-Path "$innoDir\ISCC.exe")) {
+            throw "Inno Setup x64 compiler was not installed."
+          }
+
+          # sccache: latest stable Windows x64 release
+          $sccacheRelease = Get-LatestRelease "mozilla/sccache"
+          $sccacheAsset = Get-ReleaseAsset $sccacheRelease `
+            '^sccache-v.*-x86_64-pc-windows-msvc\.zip$'
+
+          $sccacheZip = Download-Asset $sccacheAsset "$downloadRoot\sccache.zip"
+          $sccacheDir = "$toolsRoot\sccache"
+
+          New-Item -ItemType Directory -Force -Path $sccacheDir | Out-Null
+          Expand-Archive -Path $sccacheZip -DestinationPath $sccacheDir -Force
+
+          $sccacheExe = Get-ChildItem $sccacheDir -Filter sccache.exe -Recurse |
+            Select-Object -First 1
+
+          if (-not $sccacheExe) {
+            throw "sccache.exe was not found."
+          }
+
+          $sccacheBin = $sccacheExe.Directory.FullName
+
+          # Add tools to this job and subsequent steps.
+          $paths = @(
+            $llvmBin,
+            $cmakeBin,
+            $ninjaDir,
+            $nasmBin,
+            $pkgBin,
+            $innoDir,
+            $sccacheBin
+          )
+
+          foreach ($path in $paths) {
+            $path >> $env:GITHUB_PATH
+            $env:PATH = "$path;$env:PATH"
+          }
+
+          # Persistent sccache directory, restored by Actions Cache.
+          $sccacheCache = "$env:RUNNER_TEMP\sccache-cache"
+          New-Item -ItemType Directory -Force -Path $sccacheCache | Out-Null
+
+          "SCCACHE_DIR=$sccacheCache" >> $env:GITHUB_ENV
+          "SCCACHE_CACHE_SIZE=4G" >> $env:GITHUB_ENV
+
+          $llvmVersion = $llvmRelease.tag_name -replace '^llvmorg', ''
+          $cmakeVersion = $cmakeRelease.tag_name -replace '^v', ''
+          $ninjaVersion = (& ninja --version).Trim()
+          $pkgVersion = (& pkgconf --version).Trim()
+          $sccacheVersion = (& sccache --version).Trim()
+          $innoVersion = $innoRelease.tag_name
+          $nasmVersionOutput = (& nasm -v).Trim()
+
+          "llvm_version=$llvmVersion" >> $env:GITHUB_OUTPUT
+          "cmake_version=$cmakeVersion" >> $env:GITHUB_OUTPUT
+          "ninja_version=$ninjaVersion" >> $env:GITHUB_OUTPUT
+          "nasm_version=$nasmVersion" >> $env:GITHUB_OUTPUT
+          "pkgconf_version=$pkgVersion" >> $env:GITHUB_OUTPUT
+          "inno_version=$innoVersion" >> $env:GITHUB_OUTPUT
+          "sccache_version=$sccacheVersion" >> $env:GITHUB_OUTPUT
+
+          Write-Host "LLVM: $llvmVersion"
+          Write-Host "CMake: $cmakeVersion"
+          Write-Host "Ninja: $ninjaVersion"
+          Write-Host "NASM: $nasmVersionOutput"
+          Write-Host "pkgconf: $pkgVersion"
+          Write-Host "Inno Setup: $innoVersion"
+          Write-Host "sccache: $sccacheVersion"
+
+          cmake --version
+          clang-cl --version
+          ninja --version
+          nasm -v
+          pkg-config --version
+          sccache --version
+
+      # ------------------------------------------------------------
+      # 4. Restore caches
+      #
+      # Every run gets a new cache key so new cache entries can be
+      # saved. Restore prefixes allow reuse of the previous cache.
+      # ------------------------------------------------------------
+
+      - name: Prepare cache directories
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force `
+            -Path "ladybird\Build\caches\vcpkg-binary-cache" | Out-Null
+
+          New-Item -ItemType Directory -Force `
+            -Path "ladybird\Build\vcpkg-release" | Out-Null
+
+          New-Item -ItemType Directory -Force `
+            -Path "$env:USERPROFILE\.cargo\registry" | Out-Null
+
+          New-Item -ItemType Directory -Force `
+            -Path "$env:USERPROFILE\.cargo\git" | Out-Null
+
+          New-Item -ItemType Directory -Force `
+            -Path "$env:RUNNER_TEMP\sccache-cache" | Out-Null
+
+      - name: Restore vcpkg binary and tool cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ladybird/Build/caches/vcpkg-binary-cache
+            ladybird/Build/vcpkg-release
+          key: ladybird-vcpkg-${{ runner.os }}-${{ steps.tools.outputs.llvm_version }}-${{ hashFiles('ladybird/vcpkg.json', 'ladybird/vcpkg-configuration.json', 'ladybird/Meta/CMake/vcpkg/**', 'ladybird/Meta/CMake/environment.cmake') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ladybird-vcpkg-${{ runner.os }}-${{ steps.tools.outputs.llvm_version }}-${{ hashFiles('ladybird/vcpkg.json', 'ladybird/vcpkg-configuration.json', 'ladybird/Meta/CMake/vcpkg/**', 'ladybird/Meta/CMake/environment.cmake') }}-
+            ladybird-vcpkg-${{ runner.os }}-${{ steps.tools.outputs.llvm_version }}-
+
+      - name: Restore Cargo dependency cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ladybird-cargo-${{ runner.os }}-${{ steps.rust.outputs.rust_version }}-${{ hashFiles('ladybird/Cargo.lock', 'ladybird/rust-toolchain.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ladybird-cargo-${{ runner.os }}-${{ steps.rust.outputs.rust_version }}-${{ hashFiles('ladybird/Cargo.lock', 'ladybird/rust-toolchain.toml') }}-
+            ladybird-cargo-${{ runner.os }}-${{ steps.rust.outputs.rust_version }}-
+
+      - name: Restore sccache compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sccache-cache
+          key: ladybird-sccache-${{ runner.os }}-${{ steps.tools.outputs.llvm_version }}-${{ steps.rust.outputs.rust_version }}-${{ steps.tools.outputs.sccache_version }}-${{ hashFiles('.github/workflows/build-windows.yml', 'ladybird/Meta/CMake/compile_options.cmake', 'ladybird/Meta/CMake/presets/CMakeWindowsPresets.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ladybird-sccache-${{ runner.os }}-${{ steps.tools.outputs.llvm_version }}-${{ steps.rust.outputs.rust_version }}-${{ steps.tools.outputs.sccache_version }}-${{ hashFiles('.github/workflows/build-windows.yml', 'ladybird/Meta/CMake/compile_options.cmake', 'ladybird/Meta/CMake/presets/CMakeWindowsPresets.json') }}-
+            ladybird-sccache-${{ runner.os }}-${{ steps.tools.outputs.llvm_version }}-${{ steps.rust.outputs.rust_version }}-${{ steps.tools.outputs.sccache_version }}-
+
+      # ------------------------------------------------------------
+      # 5. Patch upstream build configuration
+      #
+      # Keep the official preset and official build script.
+      # Only inject required cache variables and x86-64-v3 flags.
+      # ------------------------------------------------------------
+
+      - name: Configure official Windows Release preset
+        shell: pwsh
+        working-directory: ladybird
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $presetPath = "Meta/CMake/presets/CMakeWindowsPresets.json"
+          $preset = Get-Content $presetPath -Raw | ConvertFrom-Json -AsHashtable
+
+          $release = $preset.configurePresets |
+            Where-Object { $_.name -eq "Release" } |
+            Select-Object -First 1
+
+          if (-not $release) {
+            throw "Official Windows Release preset was not found."
+          }
+
+          if (-not $release.cacheVariables) {
+            $release.cacheVariables = @{}
+          }
+
+          $variables = @{
+            BUILD_TESTING = "OFF"
+            ENABLE_COMPILER_EXPLORER_BUILD = "ON"
+            ENABLE_FUZZERS = "OFF"
+            ENABLE_CLANG_PLUGINS = "OFF"
+            ENABLE_INSTALL_HEADERS = "OFF"
+            ENABLE_GUI_TARGETS = "ON"
+
+            LADYBIRD_ENABLE_CCACHE = "OFF"
+            LADYBIRD_ENABLE_LTO = "OFF"
+            LADYBIRD_GENERATE_SYMBOL_FILES = "OFF"
+            LADYBIRD_ENABLE_UPDATE_CHECK = "OFF"
+
+            LAGOM_LINK_POOL_SIZE = "2"
+
+            CMAKE_C_COMPILER_LAUNCHER = "sccache"
+            CMAKE_CXX_COMPILER_LAUNCHER = "sccache"
+          }
+
+          foreach ($entry in $variables.GetEnumerator()) {
+            $release.cacheVariables[$entry.Key] = $entry.Value
+          }
+
+          $json = $preset | ConvertTo-Json -Depth 100
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) $presetPath),
+            $json,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          # Rust's CMake integration reads RUSTC_WRAPPER from the environment.
+          $sccache = (Get-Command sccache.exe).Source
+          "RUSTC_WRAPPER=$sccache" >> $env:GITHUB_ENV
+
+          Write-Host "Official Release preset configured for sccache."
+          Write-Host "Link pool size: 2"
+
+      - name: Enable x86-64-v3 for C++ and Rust
+        shell: pwsh
+        working-directory: ladybird
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $path = "Meta/CMake/compile_options.cmake"
+          $content = Get-Content $path -Raw
+
+          $marker = 'elseif (CMAKE_SYSTEM_PROCESSOR STREQUAL "riscv64")'
+
+          if (-not $content.Contains($marker)) {
+            throw "Unable to find the expected upstream CPU configuration block."
+          }
+
+          if (-not $content.Contains("-march=x86-64-v3")) {
+            $replacement = @'
+          elseif (WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+              add_cxx_compile_options(/clang:-march=x86-64-v3)
+              set(RUSTC_TARGET_CPU_FLAGS -Ctarget-cpu=x86-64-v3)
+          elseif (CMAKE_SYSTEM_PROCESSOR STREQUAL "riscv64")
+          '@
+
+            $content = $content.Replace($marker, $replacement.TrimStart())
+            Set-Content -Path $path -Value $content -Encoding utf8
+          }
+
+          if (-not (Select-String -Path $path -Pattern 'march=x86-64-v3' -Quiet)) {
+            throw "x86-64-v3 C++ compiler flags were not applied."
+          }
+
+          if (-not (Select-String -Path $path -Pattern 'target-cpu=x86-64-v3' -Quiet)) {
+            throw "x86-64-v3 Rust compiler flags were not applied."
+          }
+
+          Write-Host "C++ and Rust are configured for x86-64-v3."
+
+      # ------------------------------------------------------------
+      # 6. Build using the official Ladybird build script
+      # ------------------------------------------------------------
+
+      - name: Build Ladybird with official build script
+        shell: pwsh
+        working-directory: ladybird
+        env:
+          CARGO_TERM_COLOR: always
+          VCPKG_DISABLE_METRICS: "1"
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $jobs = [Math]::Min(4, [Environment]::ProcessorCount)
+          $jobs = [Math]::Max(2, $jobs)
+
+          Write-Host "Build jobs: $jobs"
+          Write-Host "sccache directory: $env:SCCACHE_DIR"
+
+          sccache --zero-stats
+
+          python Meta/ladybird.py build --preset Release --jobs "$jobs"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Official Ladybird build failed."
+          }
+
+          Write-Host "Ladybird build completed."
+
+      # ------------------------------------------------------------
+      # 7. Install only the official runtime component
+      # ------------------------------------------------------------
+
+      - name: Install Ladybird runtime
+        shell: pwsh
+        working-directory: ladybird
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $stage = "$env:GITHUB_WORKSPACE\stage"
+
+          if (Test-Path $stage) {
+            Remove-Item $stage -Recurse -Force
+          }
+
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          $env:LADYBIRD_SOURCE_DIR = (Get-Location).Path
+          $env:LADYBIRD_MAIN_SOURCE_DIR = (Get-Location).Path
+
+          cmake --install "Build/release" `
+            --prefix "$stage" `
+            --component ladybird_Runtime `
+            --config RelWithDebInfo
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Runtime installation failed."
+          }
+
+          if (-not (Test-Path "$stage\bin\ladybird.exe")) {
+            throw "Installed ladybird.exe was not found."
+          }
+
+          Write-Host "Runtime installation completed."
+
+      # ------------------------------------------------------------
+      # 8. Runtime packaging audit
+      # ------------------------------------------------------------
+
+      - name: Audit runtime package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $stage = "$env:GITHUB_WORKSPACE\stage"
+
+          # Remove development and debug artifacts.
+          $unwantedExtensions = @(
+            ".c", ".cc", ".cpp", ".cxx",
+            ".h", ".hh", ".hpp",
+            ".rs", ".py",
+            ".obj", ".lib", ".exp",
+            ".ilk", ".idb", ".pch",
+            ".pdb"
+          )
+
+          Get-ChildItem $stage -File -Recurse |
+            Where-Object {
+              $unwantedExtensions -contains $_.Extension.ToLowerInvariant() -or
+              $_.Name -eq "BUILD-INFO.txt" -or
+              $_.Name -eq "Start-Ladybird.cmd"
+            } |
+            Remove-Item -Force
+
+          # The runtime component should contain the browser and its runtime helpers.
+          $executables = @(Get-ChildItem $stage -Filter "*.exe" -File -Recurse)
+          $libraries = @(Get-ChildItem $stage -Filter "*.dll" -File -Recurse)
+
+          if (-not (Test-Path "$stage\bin\ladybird.exe")) {
+            throw "Runtime audit failed: ladybird.exe is missing."
+          }
+
+          if ($executables.Count -lt 1) {
+            throw "Runtime audit failed: no executable files were installed."
+          }
+
+          if ($libraries.Count -lt 1) {
+            throw "Runtime audit failed: no runtime DLLs were installed."
+          }
+
+          $badFiles = Get-ChildItem $stage -File -Recurse |
+            Where-Object {
+              $_.Extension.ToLowerInvariant() -in @(
+                ".c", ".cc", ".cpp", ".cxx",
+                ".h", ".hh", ".hpp", ".rs", ".py",
+                ".obj", ".lib", ".exp", ".ilk",
+                ".idb", ".pch", ".pdb"
+              ) -or
+              $_.Name -in @("BUILD-INFO.txt", "Start-Ladybird.cmd")
+            }
+
+          if ($badFiles) {
+            $badFiles | ForEach-Object { Write-Host $_.FullName }
+            throw "Development files were found in the runtime package."
+          }
+
+          Write-Host "Runtime EXE count: $($executables.Count)"
+          Write-Host "Runtime DLL count: $($libraries.Count)"
+
+          Write-Host "Installed executables:"
+          $executables | ForEach-Object {
+            Write-Host $_.FullName
+          }
+
+      # ------------------------------------------------------------
+      # 9. Browser startup smoke test
+      # ------------------------------------------------------------
+
+      - name: Browser startup smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $stage = "$env:GITHUB_WORKSPACE\stage"
+          $browser = "$stage\bin\ladybird.exe"
+
+          $stdout = "$env:RUNNER_TEMP\ladybird-stdout.log"
+          $stderr = "$env:RUNNER_TEMP\ladybird-stderr.log"
+
+          Remove-Item $stdout, $stderr -Force -ErrorAction SilentlyContinue
+
+          $env:LADYBIRD_ATTACH_CONSOLE = "1"
+
+          $process = Start-Process `
+            -FilePath $browser `
+            -WorkingDirectory "$stage\bin" `
+            -PassThru `
+            -RedirectStandardOutput $stdout `
+            -RedirectStandardError $stderr
+
+          Start-Sleep -Seconds 8
+          $process.Refresh()
+
+          $output = ""
+
+          if (Test-Path $stdout) {
+            $output += Get-Content $stdout -Raw
+          }
+
+          if (Test-Path $stderr) {
+            $output += Get-Content $stderr -Raw
+          }
+
+          if ($output -match "Failed to connect to RequestServer|Failed to receive message_id") {
+            Write-Host $output
+            throw "Browser startup reported a RequestServer/IPC failure."
+          }
+
+          if ($process.HasExited -and $process.ExitCode -ne 0) {
+            Write-Host $output
+            throw "Browser exited during startup with code $($process.ExitCode)."
+          }
+
+          if ($process.HasExited) {
+            Write-Warning "Browser exited cleanly during the headless smoke test."
+          } else {
+            Write-Host "Browser process remained alive after startup."
+          }
+
+          # Stop browser and helper processes started by this smoke test.
+          $runtimeNames = Get-ChildItem $stage -Filter "*.exe" -File -Recurse |
+            ForEach-Object { [System.IO.Path]::GetFileNameWithoutExtension($_.Name) } |
+            Select-Object -Unique
+
+          foreach ($name in $runtimeNames) {
+            Get-Process -Name $name -ErrorAction SilentlyContinue |
+              Stop-Process -Force -ErrorAction SilentlyContinue
+          }
+
+      # ------------------------------------------------------------
+      # 10. Create Portable ZIP and 64-bit Setup EXE
+      # ------------------------------------------------------------
+
+      - name: Create Portable ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $stage = "$env:GITHUB_WORKSPACE\stage"
+          $dist = "$env:GITHUB_WORKSPACE\dist"
+
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+          $zip = "$dist\Ladybird Windows Portable.zip"
+
+          if (Test-Path $zip) {
+            Remove-Item $zip -Force
+          }
+
+          Compress-Archive `
+            -Path "$stage\*" `
+            -DestinationPath $zip `
+            -CompressionLevel Optimal
+
+          if (-not (Test-Path $zip)) {
+            throw "Portable ZIP was not created."
+          }
+
+          if ((Get-Item $zip).Length -le 0) {
+            throw "Portable ZIP is empty."
+          }
+
+      - name: Create 64-bit Inno Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $stage = "$env:GITHUB_WORKSPACE\stage"
+          $dist = "$env:GITHUB_WORKSPACE\dist"
+          $iss = "$env:GITHUB_WORKSPACE\Ladybird.iss"
+
+          $iscc = "C:\Tools\InnoSetup\ISCC.exe"
+
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler was not found."
+          }
+
+          $script = @'
+          #define MyAppName "Ladybird"
+          #define MyAppVersion "Windows Build"
+
+          [Setup]
+          AppId={{B1E2AFA5-7D65-4E4C-9C3A-7B7B6B7E1001}
+          AppName={#MyAppName}
+          AppVersion={#MyAppVersion}
+          AppPublisher=LadybirdBrowser
+          DefaultDirName={autopf}\Ladybird
+          DefaultGroupName=Ladybird
+          OutputDir=dist
+          OutputBaseFilename=Ladybird Windows Setup
+          ArchitecturesAllowed=x64
+          ArchitecturesInstallIn64BitMode=x64
+          PrivilegesRequired=admin
+          Compression=lzma2
+          SolidCompression=yes
+          UninstallDisplayIcon={app}\bin\ladybird.exe
+          WizardStyle=modern
+
+          [Tasks]
+          Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
+
+          [Files]
+          Source: "stage\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+          [Icons]
+          Name: "{autoprograms}\Ladybird"; Filename: "{app}\bin\ladybird.exe"
+          Name: "{autodesktop}\Ladybird"; Filename: "{app}\bin\ladybird.exe"; Tasks: desktopicon
+
+          [Run]
+          Filename: "{app}\bin\ladybird.exe"; Description: "Launch Ladybird"; Flags: postinstall nowait skipifsilent
+          '@
+
+          Set-Content -Path $iss -Value $script -Encoding utf8
+
+          Push-Location $env:GITHUB_WORKSPACE
+          try {
+            & $iscc $iss
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Inno Setup compilation failed."
+            }
+          }
+          finally {
+            Pop-Location
+          }
+
+          $setup = "$dist\Ladybird Windows Setup.exe"
+
+          if (-not (Test-Path $setup)) {
+            throw "Setup EXE was not created."
+          }
+
+          if ((Get-Item $setup).Length -le 0) {
+            throw "Setup EXE is empty."
+          }
+
+      # ------------------------------------------------------------
+      # 11. Final cache statistics and artifact upload
+      # ------------------------------------------------------------
+
+      - name: Show compiler cache statistics
+        if: always()
+        shell: pwsh
+        run: |
+          if (Get-Command sccache -ErrorAction SilentlyContinue) {
+            sccache --show-stats
+            sccache --stop-server
+          }
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ladybird-Windows-x64
+          path: |
+            dist/Ladybird Windows Setup.exe
+            dist/Ladybird Windows Portable.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      # ------------------------------------------------------------
+      # 12. Publish release
+      #     Setup EXE first, Portable ZIP second
+      # ------------------------------------------------------------
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.publish_release && inputs.ref == 'master')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $sha = "${{ steps.upstream.outputs.sha }}"
+          $short = "${{ steps.upstream.outputs.short }}"
+
+          $timezone = [System.TimeZoneInfo]::FindSystemTimeZoneById(
+            "China Standard Time"
+          )
+
+          $chinaTime = [System.TimeZoneInfo]::ConvertTime(
+            [DateTimeOffset]::UtcNow,
+            $timezone
+          )
+
+          $timestamp = $chinaTime.ToString("yyyyMMdd-HHmm")
+          $tag = "master-$timestamp-$env:GITHUB_RUN_ID"
+
+          $title = "Ladybird Windows Master Build"
+          $notes = "Automated release every 12 hours, built directly from upstream commit LadybirdBrowser/ladybird@$short."
+
+          gh release create $tag `
+            --title "$title" `
+            --notes "$notes" `
+            --target "$sha"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "GitHub Release creation failed."
+          }
+
+          # Upload order is intentional.
+          gh release upload $tag "dist/Ladybird Windows Setup.exe"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Setup EXE upload failed."
+          }
+
+          gh release upload $tag "dist/Ladybird Windows Portable.zip"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Portable ZIP upload failed."
+          }
+
+          Write-Host "Published release: $tag"
