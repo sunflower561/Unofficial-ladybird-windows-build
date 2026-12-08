@@ -1,3 +1,4 @@
+
 name: Build Ladybird Windows x64
 
 on:
@@ -8,7 +9,6 @@ on:
         required: true
         default: "master"
         type: string
-
       publish_release:
         description: "Publish GitHub Release (master only)"
         required: true
@@ -43,11 +43,9 @@ jobs:
 
       TMP: C:\lb\tmp
       TEMP: C:\lb\tmp
-
       CCACHE_DISABLE: "1"
 
     steps:
-
       # ==========================================================
       # 1. Initialize short paths
       # ==========================================================
@@ -75,16 +73,17 @@ jobs:
             New-Item -ItemType Directory -Force -Path $directory | Out-Null
           }
 
-          if (Test-Path "C:\lb\stage") {
-            Remove-Item "C:\lb\stage" -Recurse -Force
+          foreach ($directory in @(
+            "C:\lb\src",
+            "C:\lb\stage",
+            "C:\lb\dist",
+            "C:\lb\downloads"
+          )) {
+            if (Test-Path $directory) {
+              Remove-Item $directory -Recurse -Force
+            }
+            New-Item -ItemType Directory -Force -Path $directory | Out-Null
           }
-
-          if (Test-Path "C:\lb\dist") {
-            Remove-Item "C:\lb\dist" -Recurse -Force
-          }
-
-          New-Item -ItemType Directory -Force -Path "C:\lb\stage" | Out-Null
-          New-Item -ItemType Directory -Force -Path "C:\lb\dist" | Out-Null
 
           git config --global core.longpaths true
 
@@ -93,12 +92,6 @@ jobs:
           "CCACHE_DISABLE=1" >> $env:GITHUB_ENV
 
           Write-Host "Short-path environment initialized."
-          Write-Host "Source: C:\lb\src"
-          Write-Host "Temporary: C:\lb\tmp"
-          Write-Host "Tools: C:\lb\tools"
-          Write-Host "Cache: C:\lb\cache"
-          Write-Host "Stage: C:\lb\stage"
-          Write-Host "Distribution: C:\lb\dist"
 
       # ==========================================================
       # 2. Fetch upstream source
@@ -120,38 +113,31 @@ jobs:
           }
 
           git init C:\lb\src
-
           if ($LASTEXITCODE -ne 0) {
             throw "Git initialization failed."
           }
 
           git -C C:\lb\src remote add origin $repo
-
           if ($LASTEXITCODE -ne 0) {
             throw "Unable to configure upstream remote."
           }
 
           git -C C:\lb\src fetch --depth=1 origin $ref
-
           if ($LASTEXITCODE -ne 0) {
             throw "Unable to fetch upstream ref: $ref"
           }
 
           git -C C:\lb\src checkout --detach FETCH_HEAD
-
           if ($LASTEXITCODE -ne 0) {
             throw "Unable to checkout upstream ref."
           }
 
           $sha = (git -C C:\lb\src rev-parse HEAD).Trim()
-
           if ($LASTEXITCODE -ne 0) {
             throw "Unable to determine upstream commit."
           }
 
           $short = $sha.Substring(0, 12)
-
-          # vcpkg cache key: upstream dependency manifests
 
           $vcpkgFiles = @(
             "C:\lb\src\vcpkg.json",
@@ -177,8 +163,6 @@ jobs:
               [System.Text.Encoding]::UTF8.GetBytes($vcpkgHashInput)
             )
           ).Substring(0, 20)
-
-          # Cargo cache key: all Cargo.lock files
 
           $cargoLocks = @(
             Get-ChildItem C:\lb\src `
@@ -213,8 +197,8 @@ jobs:
 
           Write-Host "Upstream ref: $ref"
           Write-Host "Upstream SHA: $sha"
-          Write-Host "vcpkg manifest hash: $vcpkgHash"
-          Write-Host "Cargo lock hash: $cargoHash"
+          Write-Host "vcpkg hash: $vcpkgHash"
+          Write-Host "Cargo hash: $cargoHash"
 
       # ==========================================================
       # 3. Build environment
@@ -266,7 +250,6 @@ jobs:
           }
 
           $hashManifest = "C:\lb\downloads\SHA512-MANIFEST.txt"
-
           Remove-Item $hashManifest -Force -ErrorAction SilentlyContinue
 
           function Get-LatestRelease {
@@ -274,9 +257,7 @@ jobs:
 
             $uri = "https://api.github.com/repos/$Repository/releases/latest"
 
-            $release = Invoke-RestMethod `
-              -Uri $uri `
-              -Headers $headers
+            $release = Invoke-RestMethod -Uri $uri -Headers $headers
 
             if ($release.draft -or $release.prerelease) {
               throw "Release is not stable: $Repository"
@@ -292,9 +273,7 @@ jobs:
             )
 
             $asset = $Release.assets |
-              Where-Object {
-                $_.name -match $Pattern
-              } |
+              Where-Object { $_.name -match $Pattern } |
               Select-Object -First 1
 
             if (-not $asset) {
@@ -312,41 +291,76 @@ jobs:
 
             Write-Host "Downloading $($Asset.name)"
 
-            Invoke-WebRequest `
-              -Uri $Asset.browser_download_url `
-              -OutFile $Destination `
-              -Headers $headers
+            $downloaded = $false
 
-            if (-not (Test-Path $Destination)) {
-              throw "Download failed."
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              try {
+                Remove-Item $Destination -Force -ErrorAction SilentlyContinue
+
+                Invoke-WebRequest `
+                  -Uri $Asset.browser_download_url `
+                  -OutFile $Destination `
+                  -Headers $headers
+
+                if (
+                  -not (Test-Path $Destination) -or
+                  (Get-Item $Destination).Length -le 0
+                ) {
+                  throw "Downloaded file is missing or empty."
+                }
+
+                $downloaded = $true
+                break
+              }
+              catch {
+                Write-Warning "Download attempt $attempt failed: $_"
+                Start-Sleep -Seconds (2 * $attempt)
+              }
             }
 
-            if ((Get-Item $Destination).Length -le 0) {
-              throw "Downloaded file is empty."
+            if (-not $downloaded) {
+              throw "Download failed after 3 attempts: $($Asset.name)"
             }
 
-            $hash = (
+            $sha512 = (
               Get-FileHash $Destination -Algorithm SHA512
             ).Hash
 
-            "$hash  $($Asset.name)" |
+            "$sha512  $($Asset.name)" |
               Add-Content -Path $hashManifest
 
-            Write-Host "SHA512: $hash"
+            if ($Asset.digest) {
+              if ($Asset.digest -match '^sha256:(?<hash>[A-Fa-f0-9]{64})$') {
+                $actual = (
+                  Get-FileHash $Destination -Algorithm SHA256
+                ).Hash
 
-            # Verify GitHub's published digest when available.
+                if ($actual -ne $Matches.hash) {
+                  throw "Official SHA256 digest mismatch: $($Asset.name)"
+                }
 
-            if ($Asset.digest -match '^sha256:(?<hash>[A-Fa-f0-9]{64})$') {
-              $sha256 = (
-                Get-FileHash $Destination -Algorithm SHA256
-              ).Hash
-
-              if ($sha256 -ne $Matches.hash) {
-                throw "GitHub SHA256 digest verification failed: $($Asset.name)"
+                Write-Host "Official SHA256 digest verified."
               }
+              elseif ($Asset.digest -match '^sha512:(?<hash>[A-Fa-f0-9]{128})$') {
+                $actual = (
+                  Get-FileHash $Destination -Algorithm SHA512
+                ).Hash
 
-              Write-Host "GitHub SHA256 digest verified."
+                if ($actual -ne $Matches.hash) {
+                  throw "Official SHA512 digest mismatch: $($Asset.name)"
+                }
+
+                Write-Host "Official SHA512 digest verified."
+              }
+              else {
+                throw "Unsupported official digest format: $($Asset.digest)"
+              }
             }
+            else {
+              Write-Warning "No official GitHub digest published for $($Asset.name). Local SHA512 recorded."
+            }
+
+            Write-Host "Local SHA512: $sha512"
 
             return $Destination
           }
@@ -370,10 +384,7 @@ jobs:
             }
           }
 
-          # --------------------------------------------------------
-          # LLVM
-          # Keep the existing LLVM installation method.
-          # --------------------------------------------------------
+          # LLVM: retain the existing installation method.
 
           $llvmRelease = Get-LatestRelease "llvm/llvm-project"
 
@@ -395,9 +406,7 @@ jobs:
 
           $llvmVersion = $llvmRelease.tag_name -replace '^llvmorg-?', ''
 
-          # --------------------------------------------------------
           # CMake
-          # --------------------------------------------------------
 
           $cmakeRelease = Get-LatestRelease "Kitware/CMake"
 
@@ -417,9 +426,7 @@ jobs:
             throw "CMake missing."
           }
 
-          # --------------------------------------------------------
           # Ninja
-          # --------------------------------------------------------
 
           $ninjaRelease = Get-LatestRelease "ninja-build/ninja"
 
@@ -434,16 +441,13 @@ jobs:
           $ninjaDir = "$toolsRoot\ninja"
 
           New-Item -ItemType Directory -Force -Path $ninjaDir | Out-Null
-
           Expand-Archive $ninjaZip $ninjaDir -Force
 
           if (-not (Test-Path "$ninjaDir\ninja.exe")) {
             throw "Ninja executable missing."
           }
 
-          # --------------------------------------------------------
           # NASM
-          # --------------------------------------------------------
 
           $nasmIndex = Invoke-WebRequest `
             -Uri "https://www.nasm.us/pub/nasm/releasebuilds/"
@@ -464,14 +468,14 @@ jobs:
           $nasmVersion = $nasmVersions[0]
 
           $nasmUrl = "https://www.nasm.us/pub/nasm/releasebuilds/$nasmVersion/win64/nasm-$nasmVersion-win64.zip"
-
           $nasmZip = "$downloadRoot\nasm.zip"
 
-          Invoke-WebRequest `
-            -Uri $nasmUrl `
-            -OutFile $nasmZip
+          Invoke-WebRequest -Uri $nasmUrl -OutFile $nasmZip
 
-          if (-not (Test-Path $nasmZip)) {
+          if (
+            -not (Test-Path $nasmZip) -or
+            (Get-Item $nasmZip).Length -le 0
+          ) {
             throw "NASM download failed."
           }
 
@@ -483,9 +487,7 @@ jobs:
             Add-Content -Path $hashManifest
 
           $nasmDir = "$toolsRoot\nasm"
-
           New-Item -ItemType Directory -Force -Path $nasmDir | Out-Null
-
           Expand-Archive $nasmZip $nasmDir -Force
 
           $nasmExe = Get-ChildItem $nasmDir `
@@ -499,9 +501,7 @@ jobs:
 
           $nasmBin = $nasmExe.Directory.FullName
 
-          # --------------------------------------------------------
           # pkgconf
-          # --------------------------------------------------------
 
           $pkgRelease = Get-LatestRelease "pkgconf/pkgconf"
 
@@ -515,12 +515,12 @@ jobs:
 
           Install-Msi $pkgMsi
 
-          $pkgExe = Get-Command pkgconf.exe `
-            -ErrorAction SilentlyContinue
+          $pkgExe = Get-Command pkgconf.exe -ErrorAction SilentlyContinue
 
           if ($pkgExe) {
             $pkgExePath = $pkgExe.Source
-          } else {
+          }
+          else {
             $pkgExeFile = Get-ChildItem "C:\Program Files" `
               -Filter pkgconf.exe `
               -Recurse `
@@ -540,9 +540,7 @@ jobs:
             Copy-Item $pkgExePath "$pkgBin\pkg-config.exe" -Force
           }
 
-          # --------------------------------------------------------
           # Inno Setup
-          # --------------------------------------------------------
 
           $innoRelease = Get-LatestRelease "jrsoftware/issrc"
 
@@ -578,9 +576,7 @@ jobs:
             throw "ISCC.exe missing."
           }
 
-          # --------------------------------------------------------
           # sccache
-          # --------------------------------------------------------
 
           $sccacheRelease = Get-LatestRelease "mozilla/sccache"
 
@@ -595,7 +591,6 @@ jobs:
           $sccacheDir = "$toolsRoot\sccache"
 
           New-Item -ItemType Directory -Force -Path $sccacheDir | Out-Null
-
           Expand-Archive $sccacheZip $sccacheDir -Force
 
           $sccacheExe = Get-ChildItem $sccacheDir `
@@ -607,18 +602,10 @@ jobs:
             throw "sccache.exe missing."
           }
 
-          # Use a fixed path rather than a version-dependent nested directory.
-
-          Copy-Item `
-            $sccacheExe.FullName `
-            "$sccacheDir\sccache.exe" `
-            -Force
-
+          Copy-Item $sccacheExe.FullName "$sccacheDir\sccache.exe" -Force
           $sccacheBin = $sccacheDir
 
-          # --------------------------------------------------------
           # PATH
-          # --------------------------------------------------------
 
           $paths = @(
             $llvmBin,
@@ -635,9 +622,7 @@ jobs:
             $env:PATH = "$path;$env:PATH"
           }
 
-          # --------------------------------------------------------
           # Versions
-          # --------------------------------------------------------
 
           $cmakeVersion = $cmakeRelease.tag_name -replace '^v', ''
           $ninjaVersion = (& ninja --version).Trim()
@@ -668,7 +653,7 @@ jobs:
           sccache --version
 
       # ==========================================================
-      # 5. Verify Windows tools
+      # 5. Verify tools
       # ==========================================================
 
       - name: Verify Windows build tools and short paths
@@ -676,30 +661,23 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
-          if (-not (Test-Path "C:\lb\src")) {
-            throw "Short source directory missing."
-          }
-
-          if (-not (Get-Command ninja.exe -ErrorAction SilentlyContinue)) {
-            throw "Ninja is not available in PATH."
-          }
-
-          if (-not (Get-Command clang-cl.exe -ErrorAction SilentlyContinue)) {
-            throw "clang-cl is not available."
-          }
-
-          if (-not (Get-Command rc.exe -ErrorAction SilentlyContinue)) {
-            throw "Microsoft Windows Resource Compiler rc.exe missing."
+          foreach ($command in @(
+            "ninja.exe",
+            "clang-cl.exe",
+            "cmake.exe",
+            "rc.exe",
+            "sccache.exe",
+            "nasm.exe",
+            "pkgconf.exe"
+          )) {
+            if (-not (Get-Command $command -ErrorAction SilentlyContinue)) {
+              throw "Required command missing: $command"
+            }
           }
 
           if (-not (Test-Path "C:\lb\tools\sccache\sccache.exe")) {
-            throw "sccache.exe missing."
+            throw "sccache executable missing."
           }
-
-          Write-Host "Ninja: $((Get-Command ninja.exe).Source)"
-          Write-Host "Clang: $((Get-Command clang-cl.exe).Source)"
-          Write-Host "RC: $((Get-Command rc.exe).Source)"
-          Write-Host "sccache: $((Get-Command sccache.exe).Source)"
 
           if ($env:TMP -ne "C:\lb\tmp") {
             throw "TMP is not using the short path."
@@ -709,8 +687,8 @@ jobs:
             throw "TEMP is not using the short path."
           }
 
-          # Do not set CMAKE_RC_COMPILER.
-          # CMake discovers rc.exe through the MSVC environment.
+          Write-Host "All build tools found."
+          Write-Host "Short paths verified."
 
       # ==========================================================
       # 6. Restore caches
@@ -758,29 +736,21 @@ jobs:
           }
 
           "RUSTC_WRAPPER=$sccache" >> $env:GITHUB_ENV
-
           "SCCACHE_DIR=C:\lb\cache\sccache" >> $env:GITHUB_ENV
           "SCCACHE_CACHE_SIZE=4G" >> $env:GITHUB_ENV
-
-          # Explicitly disable the competing ccache environment.
-
           "CCACHE_DISABLE=1" >> $env:GITHUB_ENV
 
           & $sccache --start-server
-
           if ($LASTEXITCODE -ne 0) {
             throw "Unable to start sccache server."
           }
 
           & $sccache --zero-stats
-
           if ($LASTEXITCODE -ne 0) {
             throw "Unable to reset sccache statistics."
           }
 
           Write-Host "sccache server started."
-          Write-Host "Rust wrapper: $sccache"
-          Write-Host "C/C++ launcher will be configured in CMake presets."
 
       # ==========================================================
       # 8. Patch upstream build configuration
@@ -792,9 +762,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
-          # --------------------------------------------------------
-          # A. FontSkia.cpp unused global variable
-          # --------------------------------------------------------
+          # FontSkia.cpp patch
 
           $fontPath = "Services/Compositor/FontSkia.cpp"
 
@@ -806,10 +774,7 @@ jobs:
 
           $fontPattern = '(?m)^([ \t]*)static bool s_use_test_font_rendering\s*\{\s*false\s*\};[ \t]*$'
 
-          $fontMatches = [regex]::Matches(
-            $fontContent,
-            $fontPattern
-          )
+          $fontMatches = [regex]::Matches($fontContent, $fontPattern)
 
           if ($fontMatches.Count -eq 1) {
             $fontContent = [regex]::Replace(
@@ -817,12 +782,14 @@ jobs:
               $fontPattern,
               '${1}[[maybe_unused]] static bool s_use_test_font_rendering { false };'
             )
-          } elseif ($fontMatches.Count -gt 1) {
+          }
+          elseif ($fontMatches.Count -gt 1) {
             throw "Multiple s_use_test_font_rendering declarations found."
-          } elseif (
+          }
+          elseif (
             $fontContent -notmatch '(?m)^\s*\[\[maybe_unused\]\]\s+static bool s_use_test_font_rendering'
           ) {
-            throw "Unable to locate the expected FontSkia.cpp declaration."
+            throw "Unable to locate expected FontSkia.cpp declaration."
           }
 
           [System.IO.File]::WriteAllText(
@@ -831,17 +798,7 @@ jobs:
             [System.Text.UTF8Encoding]::new($false)
           )
 
-          if (
-            $fontContent -notmatch '\[\[maybe_unused\]\]\s+static bool s_use_test_font_rendering'
-          ) {
-            throw "FontSkia.cpp patch verification failed."
-          }
-
-          Write-Host "FontSkia.cpp patch applied."
-
-          # --------------------------------------------------------
-          # B. Change x86-64-v2 to x86-64-v3
-          # --------------------------------------------------------
+          # CPU target patch
 
           $cpuPath = "Meta/CMake/compile_options.cmake"
 
@@ -862,11 +819,11 @@ jobs:
           )
 
           if (-not $cpuContent.Contains("-march=x86-64-v3")) {
-            throw "C++ x86-64-v3 target was not found."
+            throw "C++ x86-64-v3 target not found."
           }
 
           if (-not $cpuContent.Contains("-Ctarget-cpu=x86-64-v3")) {
-            throw "Rust x86-64-v3 target was not found."
+            throw "Rust x86-64-v3 target not found."
           }
 
           [System.IO.File]::WriteAllText(
@@ -875,19 +832,7 @@ jobs:
             [System.Text.UTF8Encoding]::new($false)
           )
 
-          Write-Host "C++ and Rust CPU targets patched to x86-64-v3."
-
-          # --------------------------------------------------------
-          # C. Patch the actual Windows CMake preset
-          # --------------------------------------------------------
-          #
-          # This is essential:
-          # LADYBIRD_BASELINE_CPU_TARGET must be ON.
-          #
-          # Otherwise upstream falls through to -march=native.
-          #
-          # sccache must also be the actual C/C++ compiler launcher.
-          # --------------------------------------------------------
+          # Windows CMake preset patch
 
           $presetPath = "Meta/CMake/presets/CMakeWindowsPresets.json"
 
@@ -899,9 +844,7 @@ jobs:
             ConvertFrom-Json -AsHashtable
 
           $windowsBase = $presets.configurePresets |
-            Where-Object {
-              $_.name -eq "windows_base"
-            } |
+            Where-Object { $_.name -eq "windows_base" } |
             Select-Object -First 1
 
           if (-not $windowsBase) {
@@ -913,16 +856,11 @@ jobs:
           }
 
           $windowsBase.cacheVariables["LADYBIRD_BASELINE_CPU_TARGET"] = "ON"
-
           $windowsBase.cacheVariables["CMAKE_C_COMPILER_LAUNCHER"] = "C:/lb/tools/sccache/sccache.exe"
-
           $windowsBase.cacheVariables["CMAKE_CXX_COMPILER_LAUNCHER"] = "C:/lb/tools/sccache/sccache.exe"
-
           $windowsBase.cacheVariables["CMAKE_INSTALL_PREFIX"] = "C:/lb/stage"
 
-          $json = ConvertTo-Json `
-            -InputObject $presets `
-            -Depth 100
+          $json = ConvertTo-Json -InputObject $presets -Depth 100
 
           [System.IO.File]::WriteAllText(
             (Join-Path (Get-Location) $presetPath),
@@ -930,51 +868,35 @@ jobs:
             [System.Text.UTF8Encoding]::new($false)
           )
 
-          # --------------------------------------------------------
-          # D. Verify the patched Windows preset
-          # --------------------------------------------------------
+          # Verify preset JSON
 
           $verify = Get-Content $presetPath -Raw |
             ConvertFrom-Json -AsHashtable
 
           $verifyWindows = $verify.configurePresets |
-            Where-Object {
-              $_.name -eq "windows_base"
-            } |
+            Where-Object { $_.name -eq "windows_base" } |
             Select-Object -First 1
 
-          if (
-            $verifyWindows.cacheVariables["LADYBIRD_BASELINE_CPU_TARGET"] -ne "ON"
-          ) {
-            throw "LADYBIRD_BASELINE_CPU_TARGET is not ON."
+          if ($verifyWindows.cacheVariables["LADYBIRD_BASELINE_CPU_TARGET"] -ne "ON") {
+            throw "Baseline CPU target is not ON."
           }
 
-          if (
-            $verifyWindows.cacheVariables["CMAKE_CXX_COMPILER_LAUNCHER"] -ne "C:/lb/tools/sccache/sccache.exe"
-          ) {
-            throw "C++ sccache launcher configuration failed."
+          if ($verifyWindows.cacheVariables["CMAKE_C_COMPILER_LAUNCHER"] -ne "C:/lb/tools/sccache/sccache.exe") {
+            throw "C compiler launcher configuration failed."
           }
 
-          if (
-            $verifyWindows.cacheVariables["CMAKE_C_COMPILER_LAUNCHER"] -ne "C:/lb/tools/sccache/sccache.exe"
-          ) {
-            throw "C sccache launcher configuration failed."
+          if ($verifyWindows.cacheVariables["CMAKE_CXX_COMPILER_LAUNCHER"] -ne "C:/lb/tools/sccache/sccache.exe") {
+            throw "C++ compiler launcher configuration failed."
           }
 
-          if (
-            $verifyWindows.cacheVariables["CMAKE_INSTALL_PREFIX"] -ne "C:/lb/stage"
-          ) {
-            throw "CMake install prefix configuration failed."
+          if ($verifyWindows.cacheVariables["CMAKE_INSTALL_PREFIX"] -ne "C:/lb/stage") {
+            throw "Install prefix configuration failed."
           }
 
-          Write-Host "Windows CMake preset patched successfully."
-          Write-Host "LADYBIRD_BASELINE_CPU_TARGET=ON"
-          Write-Host "CMAKE_C_COMPILER_LAUNCHER=sccache"
-          Write-Host "CMAKE_CXX_COMPILER_LAUNCHER=sccache"
-          Write-Host "CMAKE_INSTALL_PREFIX=C:/lb/stage"
+          Write-Host "Windows preset patched successfully."
 
       # ==========================================================
-      # 9. Build and install Ladybird
+      # 9. Build and install
       # ==========================================================
 
       - name: Build and install Ladybird
@@ -985,37 +907,14 @@ jobs:
 
           $jobs = 2
 
-          Write-Host "Source: C:\lb\src"
-          Write-Host "Temporary: C:\lb\tmp"
-          Write-Host "Build jobs: $jobs"
-          Write-Host "Vcpkg concurrency: 2"
           Write-Host "Upstream commit: ${{ steps.upstream.outputs.sha }}"
+          Write-Host "Build jobs: $jobs"
 
-          Write-Host "LLVM:"
           clang-cl --version
-
-          Write-Host "CMake:"
           cmake --version
-
-          Write-Host "Ninja:"
           ninja --version
-
-          Write-Host "NASM:"
-          nasm -v
-
-          Write-Host "Rust:"
           rustc --version
-
-          Write-Host "sccache:"
           sccache --version
-
-          # The upstream install command:
-          #
-          # 1. Configures the official Release preset.
-          # 2. Builds the ladybird target.
-          # 3. Runs the Ninja install target.
-          #
-          # This avoids building the entire default target set.
 
           python Meta/ladybird.py install --jobs "$jobs"
 
@@ -1023,14 +922,11 @@ jobs:
             throw "Official Ladybird build/install failed."
           }
 
-          Write-Host "Ladybird build and installation completed."
+          Write-Host "Ladybird build command completed."
 
-          # --------------------------------------------------------
-          # Verify actual CMake configuration
-          # --------------------------------------------------------
-
-          $cacheFile = "Build/release/CMakeCache.txt"
-          $ninjaFile = "Build/release/build.ninja"
+          $buildDir = "C:\lb\src\Build\release"
+          $cacheFile = "$buildDir\CMakeCache.txt"
+          $ninjaFile = "$buildDir\build.ninja"
 
           if (-not (Test-Path $cacheFile)) {
             throw "CMakeCache.txt missing."
@@ -1040,53 +936,96 @@ jobs:
             throw "build.ninja missing."
           }
 
-          $cache = Get-Content $cacheFile -Raw
+          # Parse CMakeCache by variable name.
+          # Do not require a specific cache type such as STRING.
+
+          $cacheValues = @{}
+
+          foreach ($line in Get-Content $cacheFile) {
+            if ($line -match '^([^:#=]+):[^=]*=(.*)$') {
+              $cacheValues[$Matches[1]] = $Matches[2].Trim()
+            }
+          }
+
+          if ($cacheValues["LADYBIRD_BASELINE_CPU_TARGET"] -ne "ON") {
+            throw "LADYBIRD_BASELINE_CPU_TARGET is not ON."
+          }
+
+          function Normalize-CMakePath {
+            param([string]$Value)
+
+            if ($null -eq $Value) {
+              return ""
+            }
+
+            return $Value.Trim().Trim('"').Replace('\', '/').TrimEnd('/').ToLowerInvariant()
+          }
+
+          $expectedSccache = "c:/lb/tools/sccache/sccache.exe"
+
+          $actualC = Normalize-CMakePath $cacheValues["CMAKE_C_COMPILER_LAUNCHER"]
+          $actualCxx = Normalize-CMakePath $cacheValues["CMAKE_CXX_COMPILER_LAUNCHER"]
+
+          if ($actualC -ne $expectedSccache) {
+            throw "C compiler launcher mismatch. Actual: $actualC"
+          }
+
+          if ($actualCxx -ne $expectedSccache) {
+            throw "C++ compiler launcher mismatch. Actual: $actualCxx"
+          }
+
+          $actualInstall = Normalize-CMakePath $cacheValues["CMAKE_INSTALL_PREFIX"]
+
+          if ($actualInstall -ne "c:/lb/stage") {
+            throw "CMake install prefix mismatch. Actual: $actualInstall"
+          }
+
           $ninjaContent = Get-Content $ninjaFile -Raw
 
-          if (
-            $cache -notmatch 'LADYBIRD_BASELINE_CPU_TARGET:BOOL=ON'
-          ) {
-            throw "CMake did not enable LADYBIRD_BASELINE_CPU_TARGET."
+          if ($ninjaContent -notmatch '(?i)sccache\.exe') {
+            throw "Ninja rules do not contain sccache."
           }
 
-          if (
-            $cache -notmatch 'CMAKE_CXX_COMPILER_LAUNCHER:STRING=C:/lb/tools/sccache/sccache.exe'
-          ) {
-            throw "CMake C++ compiler launcher is not sccache."
+          if ($ninjaContent -notmatch '-march=x86-64-v3') {
+            throw "Ninja rules do not contain x86-64-v3."
           }
 
-          if (
-            $cache -notmatch 'CMAKE_C_COMPILER_LAUNCHER:STRING=C:/lb/tools/sccache/sccache.exe'
-          ) {
-            throw "CMake C compiler launcher is not sccache."
+          if ($ninjaContent -match '-march=native') {
+            throw "Unexpected -march=native found in Ninja rules."
           }
 
-          if (
-            $ninjaContent -notmatch 'sccache\.exe'
-          ) {
-            throw "Ninja build rules do not contain sccache."
-          }
-
-          if (
-            $ninjaContent -notmatch '-march=x86-64-v3'
-          ) {
-            throw "Ninja build rules do not contain -march=x86-64-v3."
-          }
-
-          Write-Host "Verified CMake baseline CPU target."
-          Write-Host "Verified C/C++ sccache launcher."
-          Write-Host "Verified x86-64-v3 compiler flags."
+          Write-Host "CMake cache verification passed."
+          Write-Host "C/C++ sccache launchers verified."
+          Write-Host "x86-64-v3 Ninja rules verified."
 
           # --------------------------------------------------------
-          # Verify install directory
+          # Prepare runtime stage.
+          # Prefer CMake install output.
+          # If upstream's install target did not populate the prefix,
+          # copy the actual deployed runtime directory.
           # --------------------------------------------------------
 
-          if (-not (Test-Path "C:\lb\stage\bin\ladybird.exe")) {
-            throw "Installed ladybird.exe missing from C:\lb\stage\bin."
+          $browser = "C:\lb\stage\bin\ladybird.exe"
+
+          if (-not (Test-Path $browser)) {
+            $buildBin = "$buildDir\bin"
+
+            if (-not (Test-Path "$buildBin\ladybird.exe")) {
+              throw "ladybird.exe missing from both install prefix and build output."
+            }
+
+            New-Item -ItemType Directory -Force -Path "C:\lb\stage\bin" | Out-Null
+
+            Copy-Item "$buildBin\*" "C:\lb\stage\bin" -Recurse -Force
+
+            Write-Host "Runtime copied from actual build output."
           }
 
-          Write-Host "Installed browser:"
-          Write-Host "C:\lb\stage\bin\ladybird.exe"
+          if (-not (Test-Path $browser)) {
+            throw "Unable to prepare staged ladybird.exe."
+          }
+
+          Write-Host "Staged browser: $browser"
 
       # ==========================================================
       # 10. Runtime audit
@@ -1098,8 +1037,9 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $stage = "C:\lb\stage"
+          $browser = "$stage\bin\ladybird.exe"
 
-          if (-not (Test-Path "$stage\bin\ladybird.exe")) {
+          if (-not (Test-Path $browser)) {
             throw "ladybird.exe missing."
           }
 
@@ -1112,7 +1052,6 @@ jobs:
             ".hh",
             ".hpp",
             ".rs",
-            ".py",
             ".obj",
             ".lib",
             ".exp",
@@ -1122,28 +1061,24 @@ jobs:
             ".pdb"
           )
 
+          $unwantedNames = @(
+            "BUILD-INFO.txt",
+            "Start-Ladybird.cmd"
+          )
+
           Get-ChildItem $stage -File -Recurse |
             Where-Object {
               $unwantedExtensions -contains $_.Extension.ToLowerInvariant() -or
-              $_.Name -in @(
-                "BUILD-INFO.txt",
-                "Start-Ladybird.cmd"
-              )
+              $unwantedNames -contains $_.Name
             } |
             Remove-Item -Force
 
           $executables = @(
-            Get-ChildItem $stage `
-              -Filter "*.exe" `
-              -File `
-              -Recurse
+            Get-ChildItem $stage -Filter "*.exe" -File -Recurse
           )
 
           $libraries = @(
-            Get-ChildItem $stage `
-              -Filter "*.dll" `
-              -File `
-              -Recurse
+            Get-ChildItem $stage -Filter "*.dll" -File -Recurse
           )
 
           if ($executables.Count -lt 1) {
@@ -1158,10 +1093,7 @@ jobs:
             Get-ChildItem $stage -File -Recurse |
               Where-Object {
                 $unwantedExtensions -contains $_.Extension.ToLowerInvariant() -or
-                $_.Name -in @(
-                  "BUILD-INFO.txt",
-                  "Start-Ladybird.cmd"
-                )
+                $unwantedNames -contains $_.Name
               }
           )
 
@@ -1170,10 +1102,8 @@ jobs:
           }
 
           Write-Host "Runtime audit passed."
-          Write-Host "Runtime EXE count: $($executables.Count)"
-          Write-Host "Runtime DLL count: $($libraries.Count)"
-
-          Write-Host "Runtime executable list:"
+          Write-Host "EXE count: $($executables.Count)"
+          Write-Host "DLL count: $($libraries.Count)"
 
           $executables | ForEach-Object {
             Write-Host $_.FullName
@@ -1189,6 +1119,7 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $browser = "C:\lb\stage\bin\ladybird.exe"
+          $workingDirectory = "C:\lb\stage\bin"
 
           $stdout = "C:\lb\tmp\ladybird-stdout.log"
           $stderr = "C:\lb\tmp\ladybird-stderr.log"
@@ -1201,13 +1132,12 @@ jobs:
 
           $process = Start-Process `
             -FilePath $browser `
-            -WorkingDirectory "C:\lb\stage\bin" `
+            -WorkingDirectory $workingDirectory `
             -PassThru `
             -RedirectStandardOutput $stdout `
             -RedirectStandardError $stderr
 
-          Start-Sleep -Seconds 8
-
+          Start-Sleep -Seconds 10
           $process.Refresh()
 
           $output = ""
@@ -1220,9 +1150,7 @@ jobs:
             $output += Get-Content $stderr -Raw
           }
 
-          if (
-            $output -match "Failed to connect to RequestServer|Failed to receive message_id"
-          ) {
+          if ($output -match "Failed to connect to RequestServer|Failed to receive message_id") {
             Write-Host $output
             throw "RequestServer/IPC startup failure."
           }
@@ -1233,14 +1161,15 @@ jobs:
           }
 
           if ($process.HasExited) {
-            Write-Warning "Browser exited cleanly during smoke test."
-          } else {
-            Write-Host "Browser process remained alive."
+            Write-Host $output
+            throw "Browser exited before the startup check completed."
           }
 
-          # Stop browser and any helper processes started by the test.
+          Write-Host "Browser process remained alive for 10 seconds."
 
-          $runtimeNames = Get-ChildItem C:\lb\stage `
+          # Stop processes belonging to the packaged runtime.
+
+          $runtimeNames = Get-ChildItem $workingDirectory `
             -Filter "*.exe" `
             -File `
             -Recurse |
@@ -1250,8 +1179,7 @@ jobs:
             Select-Object -Unique
 
           foreach ($name in $runtimeNames) {
-            Get-Process -Name $name `
-              -ErrorAction SilentlyContinue |
+            Get-Process -Name $name -ErrorAction SilentlyContinue |
               Stop-Process -Force -ErrorAction SilentlyContinue
           }
 
@@ -1266,10 +1194,9 @@ jobs:
 
           $stage = "C:\lb\stage"
           $dist = "C:\lb\dist"
+          $zip = "$dist\Ladybird Windows Portable.zip"
 
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
-
-          $zip = "$dist\Ladybird Windows Portable.zip"
 
           if (Test-Path $zip) {
             Remove-Item $zip -Force
@@ -1303,7 +1230,6 @@ jobs:
           $stage = "C:\lb\stage"
           $dist = "C:\lb\dist"
           $iss = "C:\lb\Ladybird.iss"
-
           $iscc = "C:\lb\tools\InnoSetup\ISCC.exe"
 
           if (-not (Test-Path $iscc)) {
@@ -1400,9 +1326,7 @@ jobs:
 
           $sumFile = "C:\lb\SHA512SUMS.txt"
 
-          Remove-Item $sumFile `
-            -Force `
-            -ErrorAction SilentlyContinue
+          Remove-Item $sumFile -Force -ErrorAction SilentlyContinue
 
           foreach ($file in $files) {
             if (-not (Test-Path $file)) {
@@ -1413,9 +1337,7 @@ jobs:
               throw "Package empty: $file"
             }
 
-            $hash = (
-              Get-FileHash $file -Algorithm SHA512
-            ).Hash
+            $hash = (Get-FileHash $file -Algorithm SHA512).Hash
 
             "$hash  $([System.IO.Path]::GetFileName($file))" |
               Add-Content $sumFile
@@ -1512,7 +1434,6 @@ jobs:
           $short = "${{ steps.upstream.outputs.short }}"
 
           $timestamp = (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmm")
-
           $tag = "master-$timestamp-$env:GITHUB_RUN_ID"
 
           $title = "Ladybird Windows Master Build"
