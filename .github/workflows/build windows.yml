@@ -690,6 +690,7 @@ jobs:
           Write-Host "All build tools found."
           Write-Host "Short paths verified."
 
+
       # ==========================================================
       # 6. Restore caches
       # ==========================================================
@@ -719,6 +720,26 @@ jobs:
           restore-keys: |
             ladybird-sccache-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}-
             ladybird-sccache-${{ runner.os }}-x64-v3-
+
+      # ==========================================================
+      # 6.5. Connect vcpkg binary cache
+      # ==========================================================
+
+      - name: Configure vcpkg binary cache
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $cache = "C:\lb\cache\vcpkg"
+
+          New-Item -ItemType Directory -Force -Path $cache | Out-Null
+
+          # Ladybird adds its own binary cache source.
+          # This adds the GitHub Actions persistent cache as an additional source.
+          "VCPKG_BINARY_SOURCES=files,C:/lb/cache/vcpkg,readwrite" >> $env:GITHUB_ENV
+
+          Write-Host "vcpkg binary cache configured."
+          Write-Host "Cache directory: $cache"
 
       # ==========================================================
       # 7. Configure sccache
@@ -752,6 +773,7 @@ jobs:
 
           Write-Host "sccache server started."
 
+
       # ==========================================================
       # 8. Patch upstream build configuration
       # ==========================================================
@@ -762,7 +784,9 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
+          # --------------------------------------------------------
           # FontSkia.cpp patch
+          # --------------------------------------------------------
 
           $fontPath = "Services/Compositor/FontSkia.cpp"
 
@@ -798,7 +822,9 @@ jobs:
             [System.Text.UTF8Encoding]::new($false)
           )
 
-          # CPU target patch
+          # --------------------------------------------------------
+          # Main Ladybird CPU target: x86-64-v3
+          # --------------------------------------------------------
 
           $cpuPath = "Meta/CMake/compile_options.cmake"
 
@@ -832,7 +858,67 @@ jobs:
             [System.Text.UTF8Encoding]::new($false)
           )
 
+          # --------------------------------------------------------
+          # vcpkg Release overlay triplet: x86-64-v3
+          # --------------------------------------------------------
+
+          $tripletPath = "Meta/CMake/vcpkg/release-triplets/x64-windows.cmake"
+
+          if (-not (Test-Path $tripletPath)) {
+            throw "Upstream release x64-windows triplet missing."
+          }
+
+          $tripletContent = Get-Content $tripletPath -Raw
+
+          if (
+            $tripletContent -notmatch '(?m)^\s*include\s*\(\s*\$\{CMAKE_CURRENT_LIST_DIR\}/\.\./base-triplets/x64-windows\.cmake\s*\)'
+          ) {
+            throw "Unexpected upstream x64-windows triplet structure."
+          }
+
+          if (
+            $tripletContent -notmatch '(?m)^\s*include\s*\(\s*\$\{CMAKE_CURRENT_LIST_DIR\}/release\.cmake\s*\)'
+          ) {
+            throw "Unexpected upstream release triplet structure."
+          }
+
+          $v3Flags = @'
+
+          # Ladybird Windows x64-64-v3 dependency compilation.
+          string(APPEND VCPKG_C_FLAGS " /clang:-march=x86-64-v3")
+          string(APPEND VCPKG_CXX_FLAGS " /clang:-march=x86-64-v3")
+          '@
+
+          if ($tripletContent -notmatch 'march=x86-64-v3') {
+            $tripletContent = $tripletContent.TrimEnd() + "`r`n" + $v3Flags + "`r`n"
+          }
+
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) $tripletPath),
+            $tripletContent,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          $verifyTriplet = Get-Content $tripletPath -Raw
+
+          if (
+            $verifyTriplet -notmatch 'VCPKG_C_FLAGS.*march=x86-64-v3'
+          ) {
+            throw "vcpkg C dependency x86-64-v3 flag missing."
+          }
+
+          if (
+            $verifyTriplet -notmatch 'VCPKG_CXX_FLAGS.*march=x86-64-v3'
+          ) {
+            throw "vcpkg C++ dependency x86-64-v3 flag missing."
+          }
+
+          Write-Host "vcpkg x64-windows Release triplet patched."
+          Write-Host "vcpkg C/C++ dependencies use x86-64-v3 flags."
+
+          # --------------------------------------------------------
           # Windows CMake preset patch
+          # --------------------------------------------------------
 
           $presetPath = "Meta/CMake/presets/CMakeWindowsPresets.json"
 
@@ -868,7 +954,9 @@ jobs:
             [System.Text.UTF8Encoding]::new($false)
           )
 
+          # --------------------------------------------------------
           # Verify preset JSON
+          # --------------------------------------------------------
 
           $verify = Get-Content $presetPath -Raw |
             ConvertFrom-Json -AsHashtable
@@ -894,6 +982,8 @@ jobs:
           }
 
           Write-Host "Windows preset patched successfully."
+          Write-Host "Main Ladybird CPU target: x86-64-v3."
+          Write-Host "vcpkg dependency CPU target: x86-64-v3."
 
       # ==========================================================
       # 9. Build and install
