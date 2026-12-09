@@ -998,6 +998,62 @@ jobs:
       # 9. Build and install
       # ==========================================================
 
+      - name: Free disk space before Ladybird build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+
+          function Get-FreeSpaceGB {
+            $drive = Get-PSDrive C
+            return [math]::Round($drive.Free / 1GB, 2)
+          }
+
+          $before = Get-FreeSpaceGB
+          Write-Host "Free space before cleanup: $before GB"
+
+          $cleanupPaths = @(
+            "C:\Program Files\Android",
+            "C:\Program Files\Docker",
+            "C:\Program Files\MySQL",
+            "C:\Program Files\MongoDB",
+            "C:\Program Files\R",
+            "C:\Program Files\Microsoft SQL Server",
+            "C:\hostedtoolcache\windows\go",
+            "C:\hostedtoolcache\windows\Ruby",
+            "C:\hostedtoolcache\windows\Java_Temurin-Hotspot_jdk",
+            "C:\hostedtoolcache\windows\stack",
+            "C:\ghcup",
+            "C:\mingw64"
+          )
+
+          foreach ($path in $cleanupPaths) {
+            if (Test-Path $path) {
+              Write-Host "Removing unused software: $path"
+              Remove-Item $path -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          $tempPaths = @(
+            "C:\Users\runneradmin\AppData\Local\Temp",
+            "C:\Windows\Temp"
+          )
+
+          foreach ($path in $tempPaths) {
+            if (Test-Path $path) {
+              Get-ChildItem $path -Force -ErrorAction SilentlyContinue |
+                Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          $after = Get-FreeSpaceGB
+          Write-Host "Free space after cleanup: $after GB"
+          Write-Host "Disk space recovered: $([math]::Round($after - $before, 2)) GB"
+
+          if ($after -lt 15) {
+            Write-Warning "Less than 15 GB free before compilation."
+          }
+
+
       - name: Build and install Ladybird
         shell: pwsh
         working-directory: C:\lb\src
