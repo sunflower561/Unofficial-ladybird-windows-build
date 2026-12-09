@@ -884,13 +884,21 @@ jobs:
 
           $v3Flags = @'
 
-          # Ladybird Windows x64-64-v3 dependency compilation.
           string(APPEND VCPKG_C_FLAGS " /clang:-march=x86-64-v3")
           string(APPEND VCPKG_CXX_FLAGS " /clang:-march=x86-64-v3")
+          string(APPEND VCPKG_C_FLAGS " /clang:-mpclmul")
+          string(APPEND VCPKG_CXX_FLAGS " /clang:-mpclmul")
           '@
 
           if ($tripletContent -notmatch 'march=x86-64-v3') {
             $tripletContent = $tripletContent.TrimEnd() + "`r`n" + $v3Flags + "`r`n"
+          }
+          elseif ($tripletContent -notmatch 'mpclmul') {
+            $tripletContent = $tripletContent.TrimEnd() + "`r`n" + @'
+
+          string(APPEND VCPKG_C_FLAGS " /clang:-mpclmul")
+          string(APPEND VCPKG_CXX_FLAGS " /clang:-mpclmul")
+          '@ + "`r`n"
           }
 
           [System.IO.File]::WriteAllText(
@@ -902,20 +910,21 @@ jobs:
           $verifyTriplet = Get-Content $tripletPath -Raw
 
           if (
-            $verifyTriplet -notmatch 'VCPKG_C_FLAGS.*march=x86-64-v3'
+            $verifyTriplet -notmatch 'VCPKG_C_FLAGS.*march=x86-64-v3' -or
+            $verifyTriplet -notmatch 'VCPKG_CXX_FLAGS.*march=x86-64-v3'
           ) {
-            throw "vcpkg C dependency x86-64-v3 flag missing."
+            throw "vcpkg x86-64-v3 flags missing."
           }
 
           if (
-            $verifyTriplet -notmatch 'VCPKG_CXX_FLAGS.*march=x86-64-v3'
+            $verifyTriplet -notmatch 'VCPKG_C_FLAGS.*mpclmul' -or
+            $verifyTriplet -notmatch 'VCPKG_CXX_FLAGS.*mpclmul'
           ) {
-            throw "vcpkg C++ dependency x86-64-v3 flag missing."
+            throw "vcpkg PCLMUL flags missing."
           }
 
-          Write-Host "vcpkg x64-windows Release triplet patched."
-          Write-Host "vcpkg C/C++ dependencies use x86-64-v3 flags."
-
+          Write-Host "vcpkg C/C++ dependencies use x86-64-v3."
+          Write-Host "PCLMUL compiler feature enabled."
           # --------------------------------------------------------
           # Windows CMake preset patch
           # --------------------------------------------------------
