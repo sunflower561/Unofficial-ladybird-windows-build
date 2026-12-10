@@ -1184,21 +1184,24 @@ jobs:
 
 
       # ==========================================================
-      # 10. Automatic runtime packaging and dependency audit
+      # 10. Prepare lb-win style runtime package
       # ==========================================================
 
-      - name: Automatically prepare Ladybird runtime package
+      - name: Prepare Ladybird runtime package
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
           $stage = "C:\lb\stage"
           $build = "C:\lb\src\Build"
-          $browser = "$stage\bin\ladybird.exe"
+          $bin = "$stage\bin"
+          $browser = "$bin\ladybird.exe"
 
           if (-not (Test-Path $browser)) {
             throw "ladybird.exe missing from runtime stage."
           }
+
+          New-Item -ItemType Directory -Force -Path $bin | Out-Null
 
           # --------------------------------------------------------
           # 1. Verify CMake install manifest
@@ -1225,6 +1228,7 @@ jobs:
           }
 
           $stageRoot = [System.IO.Path]::GetFullPath($stage).TrimEnd('\') + '\'
+
           $manifestFiles = @(
             Get-Content $manifest.FullName |
               Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
@@ -1248,18 +1252,13 @@ jobs:
           Write-Host "Install manifest verified: $($manifestFiles.Count) files."
 
           # --------------------------------------------------------
-          # 2. Remove development-only content
+          # 2. Remove development-only files
           # --------------------------------------------------------
 
-          $includeDirectory = Join-Path $stage "include"
-
-          if (Test-Path $includeDirectory) {
-            Remove-Item $includeDirectory -Recurse -Force
+          if (Test-Path "$stage\include") {
+            Remove-Item "$stage\include" -Recurse -Force
             Write-Host "Removed development include directory."
           }
-
-          # Remove CMake package metadata, but preserve runtime
-          # resources under share\Ladybird and share\Lagom.
 
           foreach ($directoryName in @("Ladybird", "Lagom")) {
             $directory = Join-Path "$stage\share" $directoryName
@@ -1289,75 +1288,209 @@ jobs:
             } |
             Remove-Item -Force
 
-          # Remove empty directories left by development-file cleanup.
-          Get-ChildItem $stage -Directory -Recurse |
-            Sort-Object FullName -Descending |
-            ForEach-Object {
-              if (
-                (Test-Path $_.FullName) -and
-                -not (Get-ChildItem $_.FullName -Force | Select-Object -First 1)
-              ) {
-                Remove-Item $_.FullName -Force
+          # --------------------------------------------------------
+          # 3. Move helper executables from libexec to bin
+          # --------------------------------------------------------
+
+          $libexec = "$stage\libexec"
+
+          if (Test-Path $libexec) {
+            $helperExecutables = @(
+              Get-ChildItem $libexec -Filter "*.exe" -File -Recurse
+            )
+
+            foreach ($helper in $helperExecutables) {
+              $destination = Join-Path $bin $helper.Name
+
+              if (Test-Path $destination) {
+                $sourceHash = (Get-FileHash $helper.FullName -Algorithm SHA256).Hash
+                $targetHash = (Get-FileHash $destination -Algorithm SHA256).Hash
+
+                if ($sourceHash -ne $targetHash) {
+                  throw "Different helper executable already exists: $($helper.Name)"
+                }
+
+                Remove-Item $helper.FullName -Force
               }
+              else {
+                Move-Item -LiteralPath $helper.FullName -Destination $destination
+              }
+
+              Write-Host "Helper executable: $($helper.Name)"
             }
 
-          # --------------------------------------------------------
-          # 3. Discover runtime files automatically
-          # --------------------------------------------------------
-
-          $executables = @(
-            Get-ChildItem $stage -Filter "*.exe" -File -Recurse
-          )
-
-          $libraries = @(
-            Get-ChildItem $stage -Filter "*.dll" -File -Recurse
-          )
-
-          if ($executables.Count -eq 0) {
-            throw "No executable files found in runtime stage."
+            Remove-Item $libexec -Recurse -Force
           }
 
-          if (-not (Test-Path $browser)) {
-            throw "Main Ladybird executable was removed or is missing."
+          if (-not (Test-Path "$bin\ladybird.exe")) {
+            throw "Main Ladybird executable is missing."
           }
 
-          Write-Host "Runtime EXE files: $($executables.Count)"
-          Write-Host "Runtime DLL files: $($libraries.Count)"
+          # The driver is part of the expected Windows runtime package.
+          if (-not (Test-Path "$bin\ladybird-driver.exe")) {
+            throw "Required ladybird-driver.exe is missing from the package."
+          }
 
-          # Discover ICU runtime files without assuming a version.
-          $icuFiles = @(
-            Get-ChildItem $stage -File -Recurse |
+          # --------------------------------------------------------
+          # 4. Discover Qt plugin directories
+          # --------------------------------------------------------
+
+          $pluginDirectoryNames = @(
+            "platforms",
+            "imageformats",
+            "position",
+            "styles",
+            "tls",
+            "sqldrivers",
+            "networkinformation",
+            "iconengines",
+            "printsupport",
+            "generic",
+            "multimedia",
+            "webview"
+          )
+
+          Write-Host "Qt plugin directories are preserved."
+          Write-Host "Common DLL dependencies will be placed in bin."
+
+          # --------------------------------------------------------
+          # 5. Copy vcpkg runtime DLLs into bin
+          # --------------------------------------------------------
+
+          function Copy-DllToBin {
+            param(
+              [string]$Source,
+              [string]$Destination
+            )
+
+            if (-not (Test-Path $Source -PathType Leaf)) {
+              throw "DLL source file missing: $Source"
+            }
+
+            if (Test-Path $Destination -PathType Leaf) {
+              $sourceHash = (Get-FileHash $Source -Algorithm SHA256).Hash
+              $targetHash = (Get-FileHash $Destination -Algorithm SHA256).Hash
+
+              if ($sourceHash -ne $targetHash) {
+                throw "Conflicting DLL versions detected: $(Split-Path $Destination -Leaf)"
+              }
+
+              return
+            }
+
+            Copy-Item -LiteralPath $Source -Destination $Destination
+
+            $sourceHash = (Get-FileHash $Source -Algorithm SHA256).Hash
+            $targetHash = (Get-FileHash $Destination -Algorithm SHA256).Hash
+
+            if ($sourceHash -ne $targetHash) {
+              throw "DLL copy verification failed: $Source"
+            }
+          }
+
+          $vcpkgBinDirectories = @(
+            Get-ChildItem $build -Directory -Filter "bin" -Recurse `
+              -ErrorAction SilentlyContinue |
               Where-Object {
-                $_.Name -match '(?i)^icu.*\.(dll|dat)$'
+                $_.FullName -match '(?i)vcpkg_installed[\\/]x64-windows[\\/]bin$'
               }
           )
 
-          if ($icuFiles.Count -gt 0) {
-            Write-Host "Detected ICU runtime files:"
-            $icuFiles | ForEach-Object {
-              Write-Host $_.FullName
+          foreach ($vcpkgBin in $vcpkgBinDirectories) {
+            Write-Host "Using vcpkg runtime directory: $($vcpkgBin.FullName)"
+
+            Get-ChildItem $vcpkgBin.FullName -Filter "*.dll" -File |
+              ForEach-Object {
+                Copy-DllToBin `
+                  -Source $_.FullName `
+                  -Destination (Join-Path $bin $_.Name)
+              }
+          }
+
+          # --------------------------------------------------------
+          # 6. Flatten duplicate runtime DLLs into bin
+          #
+          # Keep actual Qt plugin DLLs in their plugin directories.
+          # Move ordinary dependency DLLs to bin.
+          # Identical copies are removed after SHA256 verification.
+          # --------------------------------------------------------
+
+          $nestedDlls = @(
+            Get-ChildItem $bin -Filter "*.dll" -File -Recurse |
+              Where-Object {
+                $_.DirectoryName -ne $bin
+              }
+          )
+
+          foreach ($dllFile in $nestedDlls) {
+            $relativeDirectory = $dllFile.Directory.Name.ToLowerInvariant()
+            $isPluginDirectory = $pluginDirectoryNames -contains $relativeDirectory
+            $isQtPlugin = $isPluginDirectory -and
+              $dllFile.Name -match '(?i)^q.*\.dll$'
+
+            $destination = Join-Path $bin $dllFile.Name
+
+            if ($isQtPlugin) {
+              if (Test-Path $destination -PathType Leaf) {
+                $pluginHash = (Get-FileHash $dllFile.FullName -Algorithm SHA256).Hash
+                $rootHash = (Get-FileHash $destination -Algorithm SHA256).Hash
+
+                if ($pluginHash -ne $rootHash) {
+                  throw "Qt plugin conflicts with a bin DLL: $($dllFile.Name)"
+                }
+
+                Remove-Item $destination -Force
+              }
+
+              Write-Host "Keeping Qt plugin: $($dllFile.FullName)"
+              continue
+            }
+
+            if (Test-Path $destination -PathType Leaf) {
+              $sourceHash = (Get-FileHash $dllFile.FullName -Algorithm SHA256).Hash
+              $targetHash = (Get-FileHash $destination -Algorithm SHA256).Hash
+
+              if ($sourceHash -ne $targetHash) {
+                throw "Different DLL versions found in separate folders: $($dllFile.Name)"
+              }
+
+              Remove-Item $dllFile.FullName -Force
+              Write-Host "Removed identical DLL copy: $($dllFile.Name)"
+            }
+            else {
+              Move-Item -LiteralPath $dllFile.FullName -Destination $destination
+              Write-Host "Moved dependency to bin: $($dllFile.Name)"
             }
           }
 
           # --------------------------------------------------------
-          # 4. Discover dependency search directories
+          # 7. Discover runtime dependency search locations
           # --------------------------------------------------------
 
           $searchRoots = @(
-            "C:\lb\src\Build",
+            $build,
             "C:\lb\src",
             "C:\lb\tools",
-            "C:\Program Files\LLVM\bin"
+            "C:\Program Files\LLVM\bin",
+            $env:VCToolsRedistDir,
+            $env:VCToolsInstallDir
           ) | Where-Object {
-            Test-Path $_ -PathType Container
+            -not [string]::IsNullOrWhiteSpace($_) -and
+            (Test-Path $_ -PathType Container)
           } | Select-Object -Unique
 
           $pathDirectories = @(
             $env:PATH -split ';' |
-              Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-              ForEach-Object { $_.Trim('"') } |
-              Where-Object { Test-Path $_ -PathType Container }
-          )
+              Where-Object {
+                -not [string]::IsNullOrWhiteSpace($_)
+              } |
+              ForEach-Object {
+                $_.Trim('"')
+              } |
+              Where-Object {
+                Test-Path $_ -PathType Container
+              }
+          ) | Select-Object -Unique
 
           $systemDirectories = @(
             "$env:SystemRoot\System32",
@@ -1391,7 +1524,7 @@ jobs:
             )
           }
 
-          function Find-Dll {
+          function Find-DllInDirectories {
             param(
               [string]$Name,
               [string[]]$Directories
@@ -1435,11 +1568,10 @@ jobs:
           }
 
           # --------------------------------------------------------
-          # 5. Resolve imported DLLs recursively
+          # 8. Resolve all imported DLLs into bin
           #
-          # Preserve the existing directory structure.
-          # Copy dependencies beside the binary that imports them.
-          # This also handles DLLs belonging to Qt plugin folders.
+          # This includes dependencies imported by Qt plugins.
+          # The Windows application directory is bin.
           # --------------------------------------------------------
 
           for ($pass = 1; $pass -le 8; $pass++) {
@@ -1455,47 +1587,57 @@ jobs:
             )
 
             foreach ($pe in $peFiles) {
-              $imports = Get-ImportedDlls $pe.FullName
-
-              foreach ($dll in $imports) {
+              foreach ($dll in (Get-ImportedDlls $pe.FullName)) {
                 if ($dll -match '^(?i:api-ms-win-|ext-ms-win-)') {
                   continue
                 }
 
-                $local = Join-Path $pe.DirectoryName $dll
+                $rootDll = Join-Path $bin $dll
 
-                if (Test-Path $local -PathType Leaf) {
+                if (Test-Path $rootDll -PathType Leaf) {
                   continue
                 }
 
-                if (Find-Dll $dll $systemDirectories) {
+                $localDll = Join-Path $pe.DirectoryName $dll
+
+                if (Test-Path $localDll -PathType Leaf) {
+                  $localHash = (Get-FileHash $localDll -Algorithm SHA256).Hash
+
+                  Copy-DllToBin `
+                    -Source $localDll `
+                    -Destination $rootDll
+
+                  if (Test-Path $localDll) {
+                    $rootHash = (Get-FileHash $rootDll -Algorithm SHA256).Hash
+
+                    if ($localHash -eq $rootHash) {
+                      Remove-Item $localDll -Force
+                    }
+                  }
+
+                  $changed = $true
                   continue
                 }
 
-                if (Find-Dll $dll $pathDirectories) {
+                if (Find-DllInDirectories $dll $systemDirectories) {
                   continue
                 }
 
                 $source = Find-DllRecursive $dll $searchRoots
 
                 if (-not $source) {
-                  continue
+                  $source = Find-DllInDirectories $dll $pathDirectories
                 }
 
-                $sourceHash = (Get-FileHash $source -Algorithm SHA256).Hash
-
-                Copy-Item -LiteralPath $source -Destination $local -Force
-
-                $copiedHash = (Get-FileHash $local -Algorithm SHA256).Hash
-
-                if ($sourceHash -ne $copiedHash) {
-                  throw "Dependency copy verification failed: $dll"
+                if (-not $source) {
+                  throw "Unable to locate runtime dependency: $dll (required by $($pe.FullName))"
                 }
 
-                Write-Host "Resolved: $dll"
-                Write-Host "  Source: $source"
-                Write-Host "  Target: $local"
+                Copy-DllToBin `
+                  -Source $source `
+                  -Destination $rootDll
 
+                Write-Host "Resolved dependency into bin: $dll"
                 $changed = $true
               }
             }
@@ -1506,58 +1648,42 @@ jobs:
           }
 
           # --------------------------------------------------------
-          # 6. Deduplicate identical DLLs safely
-          #
-          # Only remove a duplicate when the same file exists in
-          # the same directory. Do not flatten plugin directories.
+          # 9. Remove identical DLL copies from non-plugin folders
           # --------------------------------------------------------
 
-          $dllGroups = @(
-            Get-ChildItem $stage -Filter "*.dll" -File -Recurse |
-              Group-Object {
-                (Get-FileHash $_.FullName -Algorithm SHA256).Hash
+          $remainingNestedDlls = @(
+            Get-ChildItem $bin -Filter "*.dll" -File -Recurse |
+              Where-Object {
+                $_.DirectoryName -ne $bin
               }
           )
 
-          foreach ($group in $dllGroups) {
-            if ($group.Count -lt 2) {
+          foreach ($dllFile in $remainingNestedDlls) {
+            $relativeDirectory = $dllFile.Directory.Name.ToLowerInvariant()
+            $isPluginDirectory = $pluginDirectoryNames -contains $relativeDirectory
+            $isQtPlugin = $isPluginDirectory -and
+              $dllFile.Name -match '(?i)^q.*\.dll$'
+
+            if ($isQtPlugin) {
               continue
             }
 
-            $byName = $group.Group | Group-Object Name
+            $rootDll = Join-Path $bin $dllFile.Name
 
-            foreach ($sameName in $byName) {
-              if ($sameName.Count -lt 2) {
-                continue
+            if (Test-Path $rootDll -PathType Leaf) {
+              $sourceHash = (Get-FileHash $dllFile.FullName -Algorithm SHA256).Hash
+              $targetHash = (Get-FileHash $rootDll -Algorithm SHA256).Hash
+
+              if ($sourceHash -ne $targetHash) {
+                throw "Conflicting nested DLL remains: $($dllFile.FullName)"
               }
 
-              # Different folders may have different loader/plugin
-              # search requirements. Keep those copies.
-              $sameDirectory = $sameName.Group |
-                Group-Object DirectoryName
-
-              foreach ($directoryGroup in $sameDirectory) {
-                if ($directoryGroup.Count -lt 2) {
-                  continue
-                }
-
-                $keep = $directoryGroup.Group |
-                  Select-Object -First 1
-
-                foreach ($duplicate in ($directoryGroup.Group | Select-Object -Skip 1)) {
-                  if ($duplicate.FullName -ne $keep.FullName) {
-                    Remove-Item $duplicate.FullName -Force
-                  }
-                }
-              }
+              Remove-Item $dllFile.FullName -Force
             }
           }
 
           # --------------------------------------------------------
-          # 7. Final dependency audit
-          #
-          # Every imported non-system DLL must be available beside
-          # the importing PE file, in a system directory, or PATH.
+          # 10. Final dependency audit
           # --------------------------------------------------------
 
           $missing = @()
@@ -1575,17 +1701,18 @@ jobs:
                 continue
               }
 
-              $local = Join-Path $pe.DirectoryName $dll
+              $rootDll = Join-Path $bin $dll
+              $localDll = Join-Path $pe.DirectoryName $dll
 
-              if (Test-Path $local -PathType Leaf) {
+              if (Test-Path $rootDll -PathType Leaf) {
                 continue
               }
 
-              if (Find-Dll $dll $systemDirectories) {
+              if (Test-Path $localDll -PathType Leaf) {
                 continue
               }
 
-              if (Find-Dll $dll $pathDirectories) {
+              if (Find-DllInDirectories $dll $systemDirectories) {
                 continue
               }
 
@@ -1594,7 +1721,7 @@ jobs:
           }
 
           if ($missing.Count -gt 0) {
-            Write-Host "Missing dependencies:"
+            Write-Host "Missing runtime dependencies:"
 
             $missing | ForEach-Object {
               Write-Host $_
@@ -1604,11 +1731,15 @@ jobs:
           }
 
           # --------------------------------------------------------
-          # 8. Verify package structure and runtime resources
+          # 11. Verify lb-win style directory layout
           # --------------------------------------------------------
 
-          if (-not (Test-Path "$stage\bin\ladybird.exe")) {
+          if (-not (Test-Path "$bin\ladybird.exe")) {
             throw "Main browser executable missing."
+          }
+
+          if (-not (Test-Path "$bin\ladybird-driver.exe")) {
+            throw "Required ladybird-driver.exe missing."
           }
 
           if (-not (Test-Path "$stage\share")) {
@@ -1616,7 +1747,11 @@ jobs:
           }
 
           if (Test-Path "$stage\include") {
-            throw "Development include directory still exists."
+            throw "Development include directory remains."
+          }
+
+          if (Test-Path "$stage\libexec") {
+            throw "libexec directory should have been moved into bin."
           }
 
           $remainingCmake = @(
@@ -1646,12 +1781,19 @@ jobs:
           }
 
           $finalFiles = @(Get-ChildItem $stage -File -Recurse)
+          $finalDlls = @(Get-ChildItem $bin -Filter "*.dll" -File)
+          $finalPlugins = @(
+            Get-ChildItem $bin -Filter "*.dll" -File -Recurse |
+              Where-Object {
+                $_.DirectoryName -ne $bin
+              }
+          )
 
           Write-Host "Final runtime file count: $($finalFiles.Count)"
-          Write-Host "Final PE file count: $($peFiles.Count)"
+          Write-Host "DLLs in bin root: $($finalDlls.Count)"
+          Write-Host "Qt plugin DLLs in plugin folders: $($finalPlugins.Count)"
           Write-Host "Runtime dependency audit passed."
-          Write-Host "Automatic runtime packaging completed."
-
+          Write-Host "lb-win style runtime packaging completed."
       # ==========================================================
       # 11. Browser startup smoke test
       # ==========================================================
