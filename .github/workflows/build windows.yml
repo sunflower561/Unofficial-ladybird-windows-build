@@ -1794,6 +1794,21 @@ jobs:
           Write-Host "Qt plugin DLLs in plugin folders: $($finalPlugins.Count)"
           Write-Host "Runtime dependency audit passed."
           Write-Host "lb-win style runtime packaging completed."
+
+                    # Remove empty runtime directories
+          foreach ($directory in @(
+              "$stage\lib",
+              "$stage\share\Ladybird"
+          )) {
+              if (Test-Path $directory -PathType Container) {
+                  $items = @(Get-ChildItem $directory -Force)
+
+                  if ($items.Count -eq 0) {
+                      Remove-Item $directory -Force
+                      Write-Host "Removed empty directory: $directory"
+                  }
+              }
+          }
       # ==========================================================
       # 11. Browser startup smoke test
       # ==========================================================
