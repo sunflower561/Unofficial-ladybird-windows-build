@@ -2,6 +2,10 @@
 name: Build Ladybird Windows x64
 
 on:
+  schedule:
+    - cron: "0 0 * * *"
+      timezone: "Asia/Shanghai"
+
   workflow_dispatch:
     inputs:
       ref:
@@ -101,7 +105,7 @@ jobs:
         id: upstream
         shell: pwsh
         env:
-          UPSTREAM_REF: ${{ inputs.ref }}
+          UPSTREAM_REF: ${{ github.event_name == 'schedule' && 'master' || inputs.ref }}
         run: |
           $ErrorActionPreference = "Stop"
 
