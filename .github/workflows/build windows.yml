@@ -8,13 +8,13 @@ on:
 
   workflow_dispatch:
     inputs:
-      ref:
-        description: "Upstream Ladybird branch, tag, or commit SHA"
+      source:
+        description: "Ladybird source (branch / tag / SHA)"
         required: true
         default: "master"
         type: string
-      publish_release:
-        description: "Publish/update GitHub Release using upstream Ladybird version (master only)"
+      release:
+        description: "Publish Release (master only)"
         required: true
         default: false
         type: boolean
@@ -105,7 +105,7 @@ jobs:
         id: upstream
         shell: pwsh
         env:
-          UPSTREAM_REF: ${{ github.event_name == 'schedule' && 'master' || inputs.ref || 'master' }}
+          UPSTREAM_REF: ${{ github.event_name == 'schedule' && 'master' || inputs.source || 'master' }}
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = "Stop"
@@ -2315,7 +2315,7 @@ jobs:
       # ==========================================================
 
       - name: Publish GitHub Release
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_release && inputs.ref == 'master'
+        if: github.event_name == 'workflow_dispatch' && inputs.release && inputs.ref == 'master'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
