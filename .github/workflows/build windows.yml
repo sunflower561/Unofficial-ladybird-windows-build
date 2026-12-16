@@ -2342,8 +2342,8 @@ jobs:
             throw "Unexpected upstream Ladybird release version: $upstreamVersion"
           }
 
-          # Use the official upstream version as this repository release tag.
-          $tag = $upstreamVersion
+          # Keep one concise moving tag for the upstream master branch.
+          $tag = "ladybird-master"
           $title = "Ladybird Windows x64 $upstreamVersion"
 
           $notes = @"
@@ -2371,6 +2371,13 @@ jobs:
           $releaseExists = ($LASTEXITCODE -eq 0)
 
           if ($releaseExists) {
+            # Move the stable master tag to the exact source commit used by this build.
+            gh api "repos/$env:GITHUB_REPOSITORY/git/refs/tags/$tag" --method PATCH --field "sha=$env:GITHUB_SHA" --field "force=true"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Updating the ladybird-master tag failed."
+            }
+
+            # Upload the installer first, followed by the portable ZIP.
             gh release upload $tag $setup $portable --repo "$env:GITHUB_REPOSITORY" --clobber
             if ($LASTEXITCODE -ne 0) {
               throw "Uploading assets to existing GitHub Release failed."
