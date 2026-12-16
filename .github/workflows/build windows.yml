@@ -2315,7 +2315,7 @@ jobs:
       # ==========================================================
 
       - name: Publish GitHub Release
-        if: github.event_name == 'workflow_dispatch' && inputs.release && inputs.ref == 'master'
+        if: github.event_name == 'workflow_dispatch' && inputs.release && inputs.source == 'master'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
