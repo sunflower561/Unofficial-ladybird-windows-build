@@ -14,7 +14,7 @@ on:
         default: "master"
         type: string
       release:
-        description: "Publish Release (master only)"
+        description: "Publish GitHub Release"
         required: true
         default: false
         type: boolean
@@ -2315,7 +2315,7 @@ jobs:
       # ==========================================================
 
       - name: Publish GitHub Release
-        if: github.event_name == 'workflow_dispatch' && inputs.release && inputs.source == 'master'
+        if: github.event_name == 'workflow_dispatch' && inputs.release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -2342,8 +2342,14 @@ jobs:
             throw "Unexpected upstream Ladybird release version: $upstreamVersion"
           }
 
-          # Keep one concise moving tag for the upstream master branch.
-          $tag = "ladybird-master"
+          # Master keeps one stable tag; other refs get a short commit-specific tag.
+          $sourceRef = "${{ steps.upstream.outputs.ref }}"
+          if ($sourceRef -eq "master") {
+            $tag = "ladybird-master"
+          } else {
+            $tag = "ladybird-$short"
+          }
+
           $title = "Ladybird Windows x64 $upstreamVersion"
 
           $notes = @"
@@ -2371,10 +2377,10 @@ jobs:
           $releaseExists = ($LASTEXITCODE -eq 0)
 
           if ($releaseExists) {
-            # Move the stable master tag to the exact source commit used by this build.
+            # Move the release tag to the exact workflow commit used by this build.
             gh api "repos/$env:GITHUB_REPOSITORY/git/refs/tags/$tag" --method PATCH --field "sha=$env:GITHUB_SHA" --field "force=true"
             if ($LASTEXITCODE -ne 0) {
-              throw "Updating the ladybird-master tag failed."
+              throw "Updating the release tag failed."
             }
 
             # Upload the installer first, followed by the portable ZIP.
