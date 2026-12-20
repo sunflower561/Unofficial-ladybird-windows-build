@@ -1372,16 +1372,16 @@ jobs:
       - name: Train and rebuild Ladybird with PGO
         if: inputs.optimization == 'pgo'
         shell: pwsh
-        working-directory: C:\\lb\\src
+        working-directory: C:\lb\src
         run: |
           $ErrorActionPreference = "Stop"
 
-          $profileRoot = "C:\\lb\\pgo"
+          $profileRoot = "C:\lb\pgo"
           $profileDirectory = Join-Path $profileRoot "profiles"
           $trainingDirectory = Join-Path $profileRoot "training"
           $profileData = Join-Path $profileRoot "ladybird.profdata"
-          $llvmProfdata = "C:\\Program Files\\LLVM\\bin\\llvm-profdata.exe"
-          $browser = "C:\\lb\\stage\\bin\\ladybird.exe"
+          $llvmProfdata = "C:\Program Files\LLVM\bin\llvm-profdata.exe"
+          $browser = "C:\lb\stage\bin\ladybird.exe"
 
           if (-not (Test-Path $llvmProfdata -PathType Leaf)) {
             throw "llvm-profdata.exe is missing from the official LLVM installation."
@@ -1434,7 +1434,7 @@ jobs:
           $env:LADYBIRD_ATTACH_CONSOLE = "1"
 
           Write-Host "Starting instrumented browser training against $trainingUrl"
-          $process = Start-Process -FilePath $browser -ArgumentList @($trainingUrl) -WorkingDirectory "C:\\lb\\stage\\bin" -PassThru
+          $process = Start-Process -FilePath $browser -ArgumentList @($trainingUrl) -WorkingDirectory "C:\lb\stage\bin" -PassThru
 
           try {
             Start-Sleep -Seconds 35
@@ -1532,8 +1532,8 @@ jobs:
           if (Test-Path "Build/release") {
             Remove-Item "Build/release" -Recurse -Force
           }
-          if (Test-Path "C:\\lb\\stage") {
-            Remove-Item "C:\\lb\\stage" -Recurse -Force
+          if (Test-Path "C:\lb\stage") {
+            Remove-Item "C:\lb\stage" -Recurse -Force
           }
 
           Write-Host "Starting clean profile-use Release rebuild."
@@ -1558,7 +1558,7 @@ jobs:
               $ninjaText -match '(?i)-fprofile-instr-generate') {
             throw "Final build unexpectedly still uses PGO instrumentation."
           }
-          if (-not (Test-Path "C:\\lb\\stage\\bin\\ladybird.exe" -PathType Leaf)) {
+          if (-not (Test-Path "C:\lb\stage\bin\ladybird.exe" -PathType Leaf)) {
             throw "Final PGO Release executable was not installed."
           }
 
