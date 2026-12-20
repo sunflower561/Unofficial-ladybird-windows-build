@@ -755,10 +755,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: C:\lb\cache\vcpkg
-          key: ladybird-vcpkg-${{ runner.os }}-x64-generic-${{ steps.tools.outputs.llvm_version }}-${{ steps.upstream.outputs.vcpkg_hash }}
+          key: ladybird-vcpkg-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-${{ steps.upstream.outputs.vcpkg_hash }}
           restore-keys: |
-            ladybird-vcpkg-${{ runner.os }}-x64-generic-${{ steps.tools.outputs.llvm_version }}-
-            ladybird-vcpkg-${{ runner.os }}-x64-generic-
+            ladybird-vcpkg-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-
+            ladybird-vcpkg-${{ runner.os }}-x64-v3-
 
       - name: Restore Cargo cache
         uses: actions/cache@v4
@@ -772,10 +772,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: C:\lb\cache\sccache
-          key: ladybird-sccache-${{ runner.os }}-x64-generic-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}-${{ steps.upstream.outputs.short }}
+          key: ladybird-sccache-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}-${{ steps.upstream.outputs.short }}
           restore-keys: |
-            ladybird-sccache-${{ runner.os }}-x64-generic-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}-
-            ladybird-sccache-${{ runner.os }}-x64-generic-
+            ladybird-sccache-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}-
+            ladybird-sccache-${{ runner.os }}-x64-v3-
 
       # ==========================================================
       # 6.5. Connect vcpkg binary cache
