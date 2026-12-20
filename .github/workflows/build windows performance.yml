@@ -1492,7 +1492,7 @@ jobs:
             throw "llvm-profdata failed to merge the training profiles."
           }
 
-          $profileInfo = & $llvmProfdata show --profile-summary-only $profileData 2>&1
+          $profileInfo = & $llvmProfdata show --topn=1 $profileData 2>&1
           if ($LASTEXITCODE -ne 0 -or -not $profileInfo) {
             throw "Merged PGO profile failed validation."
           }
