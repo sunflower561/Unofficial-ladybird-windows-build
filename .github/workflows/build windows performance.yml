@@ -776,7 +776,7 @@ jobs:
             "sccache.exe",
             "nasm.exe",
             "pkgconf.exe",
-            "vcpkg.exe",
+            "vcpkg.exe"
           )) {
             if (-not (Get-Command $command -ErrorAction SilentlyContinue)) {
               throw "Required command missing: $command"
