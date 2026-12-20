@@ -119,7 +119,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Rust profile-generate compile/link failed." }
           & "$dir\gen.exe"
           if ($LASTEXITCODE -ne 0) { throw "Instrumented Rust program failed." }
-          $raw = @(Get-ChildItem "$dir\*.profraw" -File -ErrorAction SilentlyContinue)
+          $raw = @(Get-ChildItem "$dir\gen-data" -Filter "*.profraw" -File -Recurse -ErrorAction SilentlyContinue)
           if (!$raw.Count) { throw "No Rust raw profile emitted; inspect rustc's profile output format." }
           & "$bin\llvm-profdata.exe" merge -failure-mode=all -o "$dir\profile.profdata" $raw.FullName
           if ($LASTEXITCODE -ne 0) { throw "Rust profile merge failed." }
