@@ -1,6 +1,6 @@
 name: Ladybird Windows x64 Performance Experiments
 
-on:
+"on":
   workflow_dispatch:
     inputs:
       source:
@@ -172,6 +172,19 @@ jobs:
           if (-not (Test-Path $manifestPath -PathType Leaf)) { throw "Upstream vcpkg.json is missing." }
           $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json -AsHashtable
           if (-not $manifest.ContainsKey("dependencies")) { throw "Unexpected vcpkg manifest structure." }
+
+          # Snapshot every upstream override before changing the registry baseline.
+          # Compare the complete ordered JSON representation after writing, not just its count.
+          $originalOverridesJson = $null
+          $hadOriginalOverrides = $manifest.ContainsKey("overrides")
+          if ($hadOriginalOverrides) {
+            if ($manifest["overrides"] -isnot [System.Collections.IEnumerable] -or
+                $manifest["overrides"] -is [string]) {
+              throw "Upstream vcpkg overrides have an unexpected structure."
+            }
+            $originalOverridesJson = ConvertTo-Json -InputObject $manifest["overrides"] -Depth 100 -Compress
+          }
+
           $manifest["builtin-baseline"] = $vcpkgBaseline
           # Keep upstream overrides: Ladybird explicitly pins several ports for
           # Qt/Harfbuzz/Meson compatibility. The latest baseline still updates
@@ -182,12 +195,27 @@ jobs:
           if ($verifyManifest["builtin-baseline"] -ne $vcpkgBaseline) {
             throw "Latest vcpkg baseline verification failed."
           }
-          if ($manifest.ContainsKey("overrides") -and
-              $verifyManifest["overrides"].Count -ne $manifest["overrides"].Count) {
-            throw "Upstream vcpkg compatibility overrides were not preserved."
+          $hasVerifiedOverrides = $verifyManifest.ContainsKey("overrides")
+          if ($hadOriginalOverrides -ne $hasVerifiedOverrides) {
+            throw "The upstream vcpkg overrides field was added or removed unexpectedly."
           }
+          if ($hadOriginalOverrides) {
+            $verifiedOverridesJson = ConvertTo-Json -InputObject $verifyManifest["overrides"] -Depth 100 -Compress
+            if ($verifiedOverridesJson -cne $originalOverridesJson) {
+              throw "One or more upstream vcpkg compatibility overrides changed."
+            }
+          }
+          elseif ($hasVerifiedOverrides) {
+            throw "Unexpected vcpkg compatibility overrides were introduced."
+          }
+
           Write-Host "Latest vcpkg baseline: $vcpkgBaseline"
-          Write-Host "Preserved $($verifyManifest["overrides"].Count) upstream compatibility overrides."
+          if ($hadOriginalOverrides) {
+            Write-Host "Verified all $($verifyManifest["overrides"].Count) upstream compatibility overrides byte-for-byte at the JSON value level."
+          }
+          else {
+            Write-Host "Upstream manifest contains no compatibility overrides."
+          }
 
           $vcpkgFiles = @(
             "C:\lb\src\vcpkg.json",
@@ -1442,7 +1470,22 @@ jobs:
               Write-Host "Helper executable: $($helper.Name)"
             }
 
-            Remove-Item $libexec -Recurse -Force
+            # Do not delete libexec wholesale. It may contain runtime data,
+            # helper scripts, or other non-EXE assets required after installation.
+            $remainingLibexecFiles = @(
+              Get-ChildItem $libexec -File -Recurse -ErrorAction SilentlyContinue
+            )
+
+            if ($remainingLibexecFiles.Count -eq 0) {
+              Remove-Item $libexec -Recurse -Force
+              Write-Host "Removed libexec because no files remain."
+            }
+            else {
+              Write-Host "Preserving $($remainingLibexecFiles.Count) non-EXE runtime file(s) under libexec."
+              $remainingLibexecFiles | ForEach-Object {
+                Write-Host "Preserved runtime file: $($_.FullName)"
+              }
+            }
           }
 
           if (-not (Test-Path "$bin\ladybird.exe")) {
@@ -1874,7 +1917,13 @@ jobs:
           }
 
           if (Test-Path "$stage\libexec") {
-            throw "libexec directory should have been moved into bin."
+            $preservedLibexecFiles = @(
+              Get-ChildItem "$stage\libexec" -File -Recurse -ErrorAction SilentlyContinue
+            )
+            if ($preservedLibexecFiles.Count -eq 0) {
+              throw "An empty libexec directory unexpectedly remains."
+            }
+            Write-Host "Preserved runtime files in libexec: $($preservedLibexecFiles.Count)"
           }
 
           $remainingCmake = @(
@@ -1918,19 +1967,21 @@ jobs:
           Write-Host "Runtime dependency audit passed."
           Write-Host "lb-win style runtime packaging completed."
 
-                    # Remove empty runtime directories
-          foreach ($directory in @(
-              "$stage\lib",
-              "$stage\share\Ladybird"
-          )) {
-              if (Test-Path $directory -PathType Container) {
-                  $items = @(Get-ChildItem $directory -Force)
+          # Remove empty directories only, deepest first. Never delete a directory
+          # containing runtime files (including non-EXE files retained in libexec).
+          $emptyDirectoryCandidates = @(
+            Get-ChildItem $stage -Directory -Recurse -ErrorAction SilentlyContinue |
+              Sort-Object { ($_.FullName -split '[\\/]').Count } -Descending
+          )
 
-                  if ($items.Count -eq 0) {
-                      Remove-Item $directory -Force
-                      Write-Host "Removed empty directory: $directory"
-                  }
+          foreach ($directory in $emptyDirectoryCandidates) {
+            if (Test-Path -LiteralPath $directory.FullName -PathType Container) {
+              $items = @(Get-ChildItem -LiteralPath $directory.FullName -Force)
+              if ($items.Count -eq 0) {
+                Remove-Item -LiteralPath $directory.FullName -Force
+                Write-Host "Removed empty runtime directory: $($directory.FullName)"
               }
+            }
           }
       # ==========================================================
       # 11. Browser startup smoke test
