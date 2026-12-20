@@ -150,8 +150,8 @@ jobs:
         with:
           name: Ladybird-Windows-PGO-Probe-Diagnostics
           path: |
-            ${{ runner.temp }}\\clang-pgo\\**\\*
-            ${{ runner.temp }}\\rust-pgo\\**\\*
+            ${{ runner.temp }}/clang-pgo/**/*
+            ${{ runner.temp }}/rust-pgo/**/*
           if-no-files-found: warn
           retention-days: 7
 
