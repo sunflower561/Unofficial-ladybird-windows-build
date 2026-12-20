@@ -497,51 +497,43 @@ jobs:
             }
           }
 
-          # LLVM: read the current stable version from the official LLVM website.
-          # The official website links to the official llvm/llvm-project release asset.
-
-          $llvmWebsite = Invoke-WebRequest `
-            -Uri "https://llvm.org/" `
-            -Headers @{ "User-Agent" = "Ladybird-Windows-Build" }
-
-          $llvmWebsiteText = [System.Net.WebUtility]::HtmlDecode(
-            [regex]::Replace($llvmWebsite.Content, '<[^>]+>', ' ')
-          )
-
-          $llvmVersionMatch = [regex]::Match(
-            $llvmWebsiteText,
-            'Download\s*now\s*:\s*LLVM\s*(?<version>\d+\.\d+\.\d+(?:\.\d+)?)',
-            [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
-          )
-
-          if (-not $llvmVersionMatch.Success) {
-            throw "Could not detect the current stable LLVM version from llvm.org."
-          }
-
-          $llvmVersion = $llvmVersionMatch.Groups["version"].Value
-          $llvmTag = "llvmorg-$llvmVersion"
-          Write-Host "LLVM official website version: $llvmVersion"
-
-          $llvmRelease = Invoke-RestMethod `
-            -Uri "https://api.github.com/repos/llvm/llvm-project/releases/tags/$llvmTag" `
+          # Select the newest stable official LLVM release that actually publishes
+          # a Windows x64 MSI. The website may announce a version before its MSI exists.
+          $llvmReleases = Invoke-RestMethod `
+            -Uri "https://api.github.com/repos/llvm/llvm-project/releases?per_page=100" `
             -Headers $headers
 
-          if ($llvmRelease.draft -or $llvmRelease.prerelease) {
-            throw "The official LLVM website resolved to a non-stable release: $llvmTag"
+          $llvmCandidates = @(
+            $llvmReleases |
+              Where-Object { -not $_.draft -and -not $_.prerelease } |
+              ForEach-Object {
+                $release = $_
+                $asset = $release.assets |
+                  Where-Object { $_.name -match "^LLVM-(?<version>\d+(?:\.\d+){2,3})-win64\.msi$" } |
+                  Select-Object -First 1
+
+                if ($asset -and $asset.digest -match "^sha256:[A-Fa-f0-9]{64}$") {
+                  [pscustomobject]@{
+                    Release = $release
+                    Asset = $asset
+                    Version = [version]([regex]::Match($asset.name, "\d+(?:\.\d+){2,3}").Value)
+                  }
+                }
+              }
+          )
+
+          $llvmCandidate = $llvmCandidates |
+            Sort-Object Version -Descending |
+            Select-Object -First 1
+
+          if (-not $llvmCandidate) {
+            throw "No stable official LLVM release with a Windows x64 MSI and SHA256 digest was found."
           }
 
-          $llvmAsset = @(
-            $llvmRelease.assets |
-              Where-Object { $_.name -eq "LLVM-$llvmVersion-win64.msi" }
-          ) | Select-Object -First 1
-
-          if (-not $llvmAsset) {
-            throw "The official LLVM release $llvmTag has no Windows x64 MSI yet. Refusing to use an older or third-party package."
-          }
-
-          if (-not $llvmAsset.digest -or $llvmAsset.digest -notmatch '^sha256:[A-Fa-f0-9]{64}$') {
-            throw "The official LLVM MSI has no valid SHA256 digest."
-          }
+          $llvmVersion = $llvmCandidate.Version.ToString()
+          $llvmRelease = $llvmCandidate.Release
+          $llvmAsset = $llvmCandidate.Asset
+          Write-Host "Latest official LLVM Windows x64 release: $llvmVersion"
 
           $llvmMsi = Download-Asset `
             $llvmAsset `
