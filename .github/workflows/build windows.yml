@@ -124,9 +124,8 @@ jobs:
             throw "Upstream ref cannot be empty."
           }
 
-          # For master builds, freeze the source at 00:00 Beijing time
-          # on the previous calendar day. This avoids building PRs merged
-          # after the agreed daily cutoff.
+          # For master builds, select the latest officially merged master commit
+          # at or before 00:00 Beijing time on the current build date.
           if ($requestedRef -eq "master") {
             $chinaTimeZone = [TimeZoneInfo]::FindSystemTimeZoneById("China Standard Time")
             $nowBeijing = [TimeZoneInfo]::ConvertTime(
@@ -135,7 +134,7 @@ jobs:
             )
 
             $cutoffLocal = [DateTime]::SpecifyKind(
-              $nowBeijing.Date.AddDays(-1),
+              $nowBeijing.Date,
               [DateTimeKind]::Unspecified
             )
 
@@ -2315,7 +2314,7 @@ jobs:
       # ==========================================================
 
       - name: Publish GitHub Release
-        if: github.event_name == 'workflow_dispatch' && inputs.release
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.release)
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
