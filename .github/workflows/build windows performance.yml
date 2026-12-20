@@ -983,7 +983,7 @@ jobs:
             Write-Host "ThinLTO enabled for C/C++ compilation and linking."
           }
           else {
-            Write-Host "Portable upstream Release baseline selected."
+            Write-Host "x86-64-v3 Release target selected."
           }
 
           $json = ConvertTo-Json -InputObject $presets -Depth 100
@@ -1172,7 +1172,7 @@ jobs:
             throw "Ninja rules do not contain sccache."
           }
 
-          if ($ninjaContent -match 'mpclmul' -or $ninjaContent -notmatch 'x86-64-v3') {
+          if ($ninjaContent -match 'x86-64-v2|mpclmul' -or $ninjaContent -notmatch 'x86-64-v3') {
             throw "Ninja rules are missing x86-64-v3 or contain an unexpected PCLMUL flag."
           }
 
@@ -2948,15 +2948,40 @@ jobs:
           $cpuContent = Get-Content $cpuPath -Raw
           $tripletContent = Get-Content $tripletPath -Raw
 
-          if (
-            $cpuContent -match 'x86-64-v3|mpclmul' -or
-            $tripletContent -match 'x86-64-v3|mpclmul'
-          ) {
-            throw "Upstream x64 baseline unexpectedly contains x86-64-v3/PCLMUL flags."
+          if ($cpuContent -notmatch '-march=x86-64-v2' -or
+              $cpuContent -notmatch '-Ctarget-cpu=x86-64-v2') {
+            throw "Expected upstream x86-64-v2 CPU settings were not found."
           }
 
-          Write-Host "Using upstream portable x64 CPU flags."
-          Write-Host "No AVX2/x86-64-v3/PCLMUL flags are injected."
+          $cpuContent = $cpuContent.Replace('-march=x86-64-v2', '-march=x86-64-v3')
+          $cpuContent = $cpuContent.Replace('-Ctarget-cpu=x86-64-v2', '-Ctarget-cpu=x86-64-v3')
+          [System.IO.File]::WriteAllText(
+            $cpuPath,
+            $cpuContent,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          if ($cpuContent -notmatch '-march=x86-64-v3' -or
+              $cpuContent -notmatch '-Ctarget-cpu=x86-64-v3' -or
+              $cpuContent -match 'x86-64-v2|mpclmul') {
+            throw "Ladybird C++/Rust x86-64-v3 target verification failed."
+          }
+
+          # vcpkg compiles dependencies in separate build trees.
+          if ($tripletContent -notmatch 'VCPKG_C_FLAGS') {
+            $tripletContent += "`nset(VCPKG_C_FLAGS `"-march=x86-64-v3`")`nset(VCPKG_CXX_FLAGS `"-march=x86-64-v3`")`n"
+            [System.IO.File]::WriteAllText(
+              $tripletPath,
+              $tripletContent,
+              [System.Text.UTF8Encoding]::new($false)
+            )
+          }
+          if ($tripletContent -notmatch 'VCPKG_C_FLAGS.*x86-64-v3' -or
+              $tripletContent -notmatch 'VCPKG_CXX_FLAGS.*x86-64-v3') {
+            throw "vcpkg C/C++ dependencies are not configured for x86-64-v3."
+          }
+
+          Write-Host "x86-64-v3 enabled for Ladybird C++, Rust, and vcpkg C/C++ dependencies."
 
           # --------------------------------------------------------
           # Windows CMake preset patch
@@ -3008,7 +3033,7 @@ jobs:
             Write-Host "ThinLTO enabled for C/C++ compilation and linking."
           }
           else {
-            Write-Host "Portable upstream Release baseline selected."
+            Write-Host "x86-64-v3 Release target selected."
           }
 
           $json = ConvertTo-Json -InputObject $presets -Depth 100
@@ -3047,8 +3072,8 @@ jobs:
           }
 
           Write-Host "Windows preset patched successfully."
-          Write-Host "Main Ladybird CPU target: upstream portable x64 baseline."
-          Write-Host "vcpkg dependencies: upstream portable x64 baseline."
+          Write-Host "Main Ladybird CPU target: x86-64-v3."
+          Write-Host "vcpkg dependencies: x86-64-v3."
 
       # ==========================================================
       # 9. Build and install
@@ -3197,7 +3222,7 @@ jobs:
             throw "Ninja rules do not contain sccache."
           }
 
-          if ($ninjaContent -match 'mpclmul' -or $ninjaContent -notmatch 'x86-64-v3') {
+          if ($ninjaContent -match 'x86-64-v2|mpclmul' -or $ninjaContent -notmatch 'x86-64-v3') {
             throw "Ninja rules are missing x86-64-v3 or contain an unexpected PCLMUL flag."
           }
 
