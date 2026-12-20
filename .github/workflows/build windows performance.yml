@@ -922,17 +922,26 @@ jobs:
 
           # vcpkg builds third-party C/C++ dependencies separately from Ladybird.
           # Apply the same ISA baseline inside the triplet, not just the main build.
-          if ($tripletContent -notmatch 'VCPKG_C_FLAGS') {
-            $tripletContent += "`nset(VCPKG_C_FLAGS `"-march=x86-64-v3`")`nset(VCPKG_CXX_FLAGS `"-march=x86-64-v3`")`n"
-            [System.IO.File]::WriteAllText(
-              $tripletPath,
-              $tripletContent,
-              [System.Text.UTF8Encoding]::new($false)
-            )
+          # vcpkg invokes clang-cl through its MSVC-compatible driver interface.
+          # Route Clang-only ISA flags through /clang: to avoid cl.exe option parsing.
+          if ($tripletContent -notmatch 'VCPKG_C_FLAGS.*?/clang:-march=x86-64-v3') {
+            $tripletContent = $tripletContent.TrimEnd() + @'
+
+          string(APPEND VCPKG_C_FLAGS " /clang:-march=x86-64-v3")
+          string(APPEND VCPKG_CXX_FLAGS " /clang:-march=x86-64-v3")
+          '@ + "`r`n"
           }
-          if ($tripletContent -notmatch 'VCPKG_C_FLAGS.*x86-64-v3' -or
-              $tripletContent -notmatch 'VCPKG_CXX_FLAGS.*x86-64-v3') {
-            throw "vcpkg C and C++ dependency flags are not both x86-64-v3."
+
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) $tripletPath),
+            $tripletContent,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          $verifyTriplet = Get-Content $tripletPath -Raw
+          if ($verifyTriplet -notmatch 'VCPKG_C_FLAGS.*?/clang:-march=x86-64-v3' -or
+              $verifyTriplet -notmatch 'VCPKG_CXX_FLAGS.*?/clang:-march=x86-64-v3') {
+            throw "vcpkg C/C++ flags are not correctly configured for clang-cl x86-64-v3."
           }
 
           Write-Host "x86-64-v3 verified for Ladybird C++/Rust and vcpkg C/C++ dependencies."
