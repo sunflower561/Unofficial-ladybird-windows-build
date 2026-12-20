@@ -1024,23 +1024,15 @@ jobs:
             throw "Unexpected upstream release triplet structure."
           }
 
+          # vcpkg uses clang-cl in MSVC driver mode; route the ISA flag through /clang:.
           $v3Flags = @'
 
           string(APPEND VCPKG_C_FLAGS " /clang:-march=x86-64-v3")
           string(APPEND VCPKG_CXX_FLAGS " /clang:-march=x86-64-v3")
-          string(APPEND VCPKG_C_FLAGS " /clang:-mpclmul")
-          string(APPEND VCPKG_CXX_FLAGS " /clang:-mpclmul")
           '@
 
-          if ($tripletContent -notmatch 'march=x86-64-v3') {
+          if ($tripletContent -notmatch '/clang:-march=x86-64-v3') {
             $tripletContent = $tripletContent.TrimEnd() + "`r`n" + $v3Flags + "`r`n"
-          }
-          elseif ($tripletContent -notmatch 'mpclmul') {
-            $tripletContent = $tripletContent.TrimEnd() + "`r`n" + @'
-
-          string(APPEND VCPKG_C_FLAGS " /clang:-mpclmul")
-          string(APPEND VCPKG_CXX_FLAGS " /clang:-mpclmul")
-          '@ + "`r`n"
           }
 
           [System.IO.File]::WriteAllText(
@@ -1050,24 +1042,15 @@ jobs:
           )
 
           $verifyTriplet = Get-Content $tripletPath -Raw
-
-          if (
-            $verifyTriplet -notmatch 'VCPKG_C_FLAGS.*march=x86-64-v3' -or
-            $verifyTriplet -notmatch 'VCPKG_CXX_FLAGS.*march=x86-64-v3'
-          ) {
-            throw "vcpkg x86-64-v3 flags missing."
+          if ($verifyTriplet -notmatch 'VCPKG_C_FLAGS.*?/clang:-march=x86-64-v3' -or
+              $verifyTriplet -notmatch 'VCPKG_CXX_FLAGS.*?/clang:-march=x86-64-v3') {
+            throw "vcpkg x86-64-v3 C/C++ flags are missing."
           }
 
-          if (
-            $verifyTriplet -notmatch 'VCPKG_C_FLAGS.*mpclmul' -or
-            $verifyTriplet -notmatch 'VCPKG_CXX_FLAGS.*mpclmul'
-          ) {
-            throw "vcpkg PCLMUL flags missing."
+          if ($verifyTriplet -match 'mpclmul') {
+            throw "Unexpected non-baseline PCLMUL requirement remains in vcpkg triplet."
           }
 
-          Write-Host "vcpkg C/C++ dependencies use x86-64-v3."
-          Write-Host "PCLMUL compiler feature enabled."
-          # --------------------------------------------------------
           # Windows CMake preset patch
           # --------------------------------------------------------
 
