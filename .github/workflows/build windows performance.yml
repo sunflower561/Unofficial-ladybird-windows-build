@@ -17,6 +17,7 @@ run-name: Ladybird Windows x64 Performance Experiment
         options:
           - baseline
           - thinlto
+          - pgo
 
 permissions:
   contents: read
@@ -1066,7 +1067,7 @@ jobs:
           $windowsBase.cacheVariables["CMAKE_INSTALL_PREFIX"] = "C:/lb/stage"
 
           $optimization = "${{ inputs.optimization }}"
-          if ($optimization -notin @("baseline", "thinlto")) {
+          if ($optimization -notin @("baseline", "thinlto", "pgo")) {
             throw "Unsupported optimization mode: $optimization"
           }
 
@@ -1083,6 +1084,24 @@ jobs:
               }
             }
             Write-Host "ThinLTO enabled for C/C++ compilation and linking."
+          }
+          elseif ($optimization -eq "pgo") {
+            foreach ($key in @(
+              "CMAKE_C_FLAGS",
+              "CMAKE_CXX_FLAGS",
+              "CMAKE_EXE_LINKER_FLAGS",
+              "CMAKE_SHARED_LINKER_FLAGS"
+            )) {
+              $current = [string]$windowsBase.cacheVariables[$key]
+              if ($current -notmatch '(?i)-fprofile-instr-generate') {
+                $windowsBase.cacheVariables[$key] = ($current + " /clang:-fprofile-instr-generate").Trim()
+              }
+            }
+
+            # Instrumented objects must not be hidden behind a compiler cache.
+            $windowsBase.cacheVariables.Remove("CMAKE_C_COMPILER_LAUNCHER")
+            $windowsBase.cacheVariables.Remove("CMAKE_CXX_COMPILER_LAUNCHER")
+            Write-Host "Clang instrumentation PGO enabled; sccache disabled for this mode."
           }
           else {
             Write-Host "x86-64-v3 Release target selected."
@@ -1249,36 +1268,43 @@ jobs:
             return $Value.Trim().Trim('"').Replace('\', '/').TrimEnd('/').ToLowerInvariant()
           }
 
+          $optimization = "${{ inputs.optimization }}"
           $expectedSccache = "c:/lb/tools/sccache/sccache.exe"
 
           $actualC = Normalize-CMakePath $cacheValues["CMAKE_C_COMPILER_LAUNCHER"]
           $actualCxx = Normalize-CMakePath $cacheValues["CMAKE_CXX_COMPILER_LAUNCHER"]
+          $ninjaContent = Get-Content $ninjaFile -Raw
 
-          if ($actualC -ne $expectedSccache) {
-            throw "C compiler launcher mismatch. Actual: $actualC"
+          if ($optimization -eq "pgo") {
+            if ($actualC -or $actualCxx -or $ninjaContent -match '(?i)sccache\.exe') {
+              throw "PGO mode must not use sccache."
+            }
+            foreach ($key in @("CMAKE_C_FLAGS", "CMAKE_CXX_FLAGS", "CMAKE_EXE_LINKER_FLAGS", "CMAKE_SHARED_LINKER_FLAGS")) {
+              if ($cacheValues[$key] -notmatch '(?i)-fprofile-instr-generate') {
+                throw "PGO instrumentation flag missing from $key."
+              }
+            }
           }
-
-          if ($actualCxx -ne $expectedSccache) {
-            throw "C++ compiler launcher mismatch. Actual: $actualCxx"
+          else {
+            if ($actualC -ne $expectedSccache) {
+              throw "C compiler launcher mismatch. Actual: $actualC"
+            }
+            if ($actualCxx -ne $expectedSccache) {
+              throw "C++ compiler launcher mismatch. Actual: $actualCxx"
+            }
+            if ($ninjaContent -notmatch '(?i)sccache\.exe') {
+              throw "Ninja rules do not contain sccache."
+            }
           }
 
           $actualInstall = Normalize-CMakePath $cacheValues["CMAKE_INSTALL_PREFIX"]
-
           if ($actualInstall -ne "c:/lb/stage") {
             throw "CMake install prefix mismatch. Actual: $actualInstall"
-          }
-
-          $ninjaContent = Get-Content $ninjaFile -Raw
-
-          if ($ninjaContent -notmatch '(?i)sccache\.exe') {
-            throw "Ninja rules do not contain sccache."
           }
 
           if ($ninjaContent -match 'x86-64-v2|mpclmul' -or $ninjaContent -notmatch 'x86-64-v3') {
             throw "Ninja rules are missing x86-64-v3 or contain an unexpected PCLMUL flag."
           }
-
-          $optimization = "${{ inputs.optimization }}"
           if ($optimization -eq "thinlto") {
             if ($cacheValues["CMAKE_CXX_FLAGS"] -notmatch '(?i)-flto=thin' -or
                 $cacheValues["CMAKE_EXE_LINKER_FLAGS"] -notmatch '(?i)-flto=thin' -or
@@ -1286,9 +1312,13 @@ jobs:
               throw "ThinLTO flags missing from CMakeCache or Ninja rules."
             }
           }
-          elseif ($cacheValues["CMAKE_CXX_FLAGS"] -match '(?i)-flto=thin' -or
-                  $cacheValues["CMAKE_EXE_LINKER_FLAGS"] -match '(?i)-flto=thin') {
+          elseif ($optimization -eq "baseline" -and
+                  ($cacheValues["CMAKE_CXX_FLAGS"] -match '(?i)-flto=thin' -or
+                   $cacheValues["CMAKE_EXE_LINKER_FLAGS"] -match '(?i)-flto=thin')) {
             throw "Baseline build unexpectedly contains ThinLTO flags."
+          }
+          elseif ($optimization -eq "pgo" -and $ninjaContent -notmatch '(?i)-fprofile-instr-generate') {
+            throw "PGO instrumentation is missing from generated Ninja rules."
           }
 
           if ($ninjaContent -match '-march=native|x86-64-v2|mpclmul') {
@@ -1334,6 +1364,205 @@ jobs:
 
           Write-Host "Staged browser: $browser"
 
+
+      # ==========================================================
+      # 9.5. Train and rebuild with Clang instrumentation PGO
+      # ==========================================================
+
+      - name: Train and rebuild Ladybird with PGO
+        if: inputs.optimization == 'pgo'
+        shell: pwsh
+        working-directory: C:\\lb\\src
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $profileRoot = "C:\\lb\\pgo"
+          $profileDirectory = Join-Path $profileRoot "profiles"
+          $trainingDirectory = Join-Path $profileRoot "training"
+          $profileData = Join-Path $profileRoot "ladybird.profdata"
+          $llvmProfdata = "C:\\Program Files\\LLVM\\bin\\llvm-profdata.exe"
+          $browser = "C:\\lb\\stage\\bin\\ladybird.exe"
+
+          if (-not (Test-Path $llvmProfdata -PathType Leaf)) {
+            throw "llvm-profdata.exe is missing from the official LLVM installation."
+          }
+          if (-not (Test-Path $browser -PathType Leaf)) {
+            throw "Instrumented Ladybird executable is missing."
+          }
+
+          New-Item -ItemType Directory -Force -Path $profileDirectory, $trainingDirectory | Out-Null
+          Get-ChildItem $profileDirectory -File -ErrorAction SilentlyContinue | Remove-Item -Force
+
+          # Use a deterministic local page: no external network dependency.
+          $html = @'
+          <!doctype html>
+          <html><head><meta charset="utf-8"><title>Ladybird PGO training</title>
+          <style>
+            body{font:16px sans-serif;margin:2rem;background:#f4f6fa;color:#20242b}
+            .grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+            .card{padding:16px;background:white;border:1px solid #ccd2dc;border-radius:8px}
+            .card:nth-child(3n){background:#eaf2ff}
+            @media(max-width:800px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+          </style></head><body>
+          <h1>Ladybird rendering and JavaScript training</h1>
+          <div id="summary"></div><div id="grid" class="grid"></div>
+          <svg width="320" height="80" viewBox="0 0 320 80"><path d="M5 70 Q80 0 160 40 T315 10" fill="none" stroke="#2463eb" stroke-width="4"/></svg>
+          <canvas id="canvas" width="320" height="80"></canvas>
+          <script>
+            const grid=document.querySelector("#grid");
+            const fragment=document.createDocumentFragment();
+            for(let i=0;i<160;i++){
+              const card=document.createElement("article");
+              card.className="card";
+              card.innerHTML="<strong>Card "+i+"</strong><p>DOM, style, layout and text shaping workload.</p>";
+              fragment.append(card);
+            }
+            grid.append(fragment);
+            const values=Array.from({length:5000},(_,i)=>Math.sin(i)*Math.cos(i/3));
+            const total=values.reduce((a,b)=>a+b,0);
+            document.querySelector("#summary").textContent="DOM nodes: "+grid.children.length+"; numeric workload: "+total.toFixed(3);
+            const ctx=document.querySelector("#canvas").getContext("2d");
+            for(let i=0;i<100;i++){ctx.fillStyle="hsl("+i*3.6+" 70% 50%)";ctx.fillRect(i*3,0,3,80);}
+          </script></body></html>
+          '@
+
+          $trainingFile = Join-Path $trainingDirectory "index.html"
+          [System.IO.File]::WriteAllText($trainingFile, $html, [System.Text.UTF8Encoding]::new($false))
+          $trainingUrl = ([System.Uri]$trainingFile).AbsoluteUri
+
+          $env:LLVM_PROFILE_FILE = Join-Path $profileDirectory "%p-%m.profraw"
+          $env:LADYBIRD_ATTACH_CONSOLE = "1"
+
+          Write-Host "Starting instrumented browser training against $trainingUrl"
+          $process = Start-Process -FilePath $browser -ArgumentList @($trainingUrl) -WorkingDirectory "C:\\lb\\stage\\bin" -PassThru
+
+          try {
+            Start-Sleep -Seconds 35
+            $process.Refresh()
+            if ($process.HasExited) {
+              throw "Instrumented Ladybird exited before the training workload completed."
+            }
+
+            # Close visible browser windows gracefully so LLVM's profile runtime flushes data.
+            $processes = Get-CimInstance Win32_Process
+            $descendants = [System.Collections.Generic.HashSet[int]]::new()
+            [void]$descendants.Add([int]$process.Id)
+
+            for ($pass = 0; $pass -lt 12; $pass++) {
+              $changed = $false
+              foreach ($candidate in $processes) {
+                if ($descendants.Contains([int]$candidate.ParentProcessId) -and
+                    $descendants.Add([int]$candidate.ProcessId)) {
+                  $changed = $true
+                }
+              }
+              if (-not $changed) { break }
+            }
+
+            $windowProcesses = @(
+              Get-Process -ErrorAction SilentlyContinue |
+                Where-Object { $descendants.Contains([int]$_.Id) -and $_.MainWindowHandle -ne 0 }
+            )
+            foreach ($windowProcess in $windowProcesses) {
+              [void]$windowProcess.CloseMainWindow()
+            }
+
+            if ($windowProcesses.Count -eq 0) {
+              [void]$process.CloseMainWindow()
+            }
+
+            if (-not $process.WaitForExit(30000)) {
+              throw "Instrumented browser did not exit cleanly; refusing to use incomplete profiles."
+            }
+          }
+          finally {
+            Remove-Item Env:LLVM_PROFILE_FILE -ErrorAction SilentlyContinue
+          }
+
+          $profiles = @(Get-ChildItem $profileDirectory -Filter "*.profraw" -File -Recurse)
+          if ($profiles.Count -eq 0) {
+            throw "No LLVM .profraw files were generated. PGO training did not complete."
+          }
+
+          Write-Host "Collected $($profiles.Count) raw profile file(s)."
+          & $llvmProfdata merge -failure-mode=all -o $profileData @($profiles.FullName)
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $profileData -PathType Leaf)) {
+            throw "llvm-profdata failed to merge the training profiles."
+          }
+
+          $profileInfo = & $llvmProfdata show --all-functions $profileData 2>&1
+          if ($LASTEXITCODE -ne 0 -or -not $profileInfo) {
+            throw "Merged PGO profile failed validation."
+          }
+
+          Write-Host "Merged PGO profile: $profileData"
+          Write-Host "Profile size: $((Get-Item $profileData).Length) bytes"
+
+          # Replace instrumentation flags with profile-use flags for the final build.
+          $presetPath = "Meta/CMake/presets/CMakeWindowsPresets.json"
+          $presets = Get-Content $presetPath -Raw | ConvertFrom-Json -AsHashtable
+          $windowsBase = $presets.configurePresets |
+            Where-Object { $_.name -eq "windows_base" } |
+            Select-Object -First 1
+          if (-not $windowsBase -or -not $windowsBase.cacheVariables) {
+            throw "windows_base preset is unavailable for the final PGO build."
+          }
+
+          $profileFlag = "/clang:-fprofile-instr-use=C:/lb/pgo/ladybird.profdata"
+          foreach ($key in @("CMAKE_C_FLAGS", "CMAKE_CXX_FLAGS", "CMAKE_EXE_LINKER_FLAGS", "CMAKE_SHARED_LINKER_FLAGS")) {
+            $current = [string]$windowsBase.cacheVariables[$key]
+            if ($current -notmatch '(?i)-fprofile-instr-generate') {
+              throw "Instrumented preset lost its expected PGO flag in $key."
+            }
+            $updated = [regex]::Replace($current, '(?i)/clang:-fprofile-instr-generate', [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $profileFlag })
+            $updated = [regex]::Replace($updated, '(?i)-fprofile-instr-generate', $profileFlag)
+            $windowsBase.cacheVariables[$key] = $updated
+          }
+
+          $windowsBase.cacheVariables.Remove("CMAKE_C_COMPILER_LAUNCHER")
+          $windowsBase.cacheVariables.Remove("CMAKE_CXX_COMPILER_LAUNCHER")
+
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) $presetPath),
+            (ConvertTo-Json -InputObject $presets -Depth 100),
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          # Never reuse instrumented objects or the instrumented install tree.
+          if (Test-Path "Build/release") {
+            Remove-Item "Build/release" -Recurse -Force
+          }
+          if (Test-Path "C:\\lb\\stage") {
+            Remove-Item "C:\\lb\\stage" -Recurse -Force
+          }
+
+          Write-Host "Starting clean profile-use Release rebuild."
+          python Meta/ladybird.py install --jobs 2
+          if ($LASTEXITCODE -ne 0) {
+            throw "Final PGO profile-use build/install failed."
+          }
+
+          $cacheFile = "Build/release/CMakeCache.txt"
+          $ninjaFile = "Build/release/build.ninja"
+          if (-not (Test-Path $cacheFile) -or -not (Test-Path $ninjaFile)) {
+            throw "Final PGO build metadata is missing."
+          }
+
+          $cacheText = Get-Content $cacheFile -Raw
+          $ninjaText = Get-Content $ninjaFile -Raw
+          if ($cacheText -notmatch '(?i)-fprofile-instr-use=C:/lb/pgo/ladybird\.profdata' -or
+              $ninjaText -notmatch '(?i)-fprofile-instr-use=C:/lb/pgo/ladybird\.profdata') {
+            throw "Final build rules do not consume the merged PGO profile."
+          }
+          if ($cacheText -match '(?i)-fprofile-instr-generate' -or
+              $ninjaText -match '(?i)-fprofile-instr-generate') {
+            throw "Final build unexpectedly still uses PGO instrumentation."
+          }
+          if (-not (Test-Path "C:\\lb\\stage\\bin\\ladybird.exe" -PathType Leaf)) {
+            throw "Final PGO Release executable was not installed."
+          }
+
+          Write-Host "Final PGO Release build verified. Instrumented binaries will not be packaged."
 
       # ==========================================================
       # 10. Prepare lb-win style runtime package
