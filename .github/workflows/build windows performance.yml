@@ -162,6 +162,5781 @@ jobs:
 
           $short = $sha.Substring(0, 12)
 
+          # Performance-only dependency experiment: move the vcpkg registry
+          # baseline to the latest official vcpkg master commit and remove
+          # upstream version overrides so manifest dependencies resolve to
+          # the newest versions available at that baseline.
+          $vcpkgRemote = git ls-remote https://github.com/microsoft/vcpkg.git refs/heads/master
+          if ($LASTEXITCODE -ne 0 -or $vcpkgRemote -notmatch '^([0-9a-f]{40})\s+refs/heads/master
+            "C:\lb\src\vcpkg.json",
+            "C:\lb\src\vcpkg-configuration.json"
+          )
+
+          $vcpkgHashInput = ""
+
+          foreach ($file in $vcpkgFiles) {
+            if (Test-Path $file) {
+              $vcpkgHashInput += (
+                Get-FileHash $file -Algorithm SHA512
+              ).Hash
+            }
+          }
+
+          if ([string]::IsNullOrEmpty($vcpkgHashInput)) {
+            throw "Unable to calculate vcpkg manifest hash."
+          }
+
+          $vcpkgHash = [System.Convert]::ToHexString(
+            [System.Security.Cryptography.SHA512]::HashData(
+              [System.Text.Encoding]::UTF8.GetBytes($vcpkgHashInput)
+            )
+          ).Substring(0, 20)
+
+          $cargoLocks = @(
+            Get-ChildItem C:\lb\src `
+              -Filter Cargo.lock `
+              -File `
+              -Recurse `
+              -ErrorAction SilentlyContinue
+          )
+
+          $cargoHashInput = ""
+
+          foreach ($lock in $cargoLocks) {
+            $cargoHashInput += (
+              Get-FileHash $lock.FullName -Algorithm SHA512
+            ).Hash
+          }
+
+          if ([string]::IsNullOrEmpty($cargoHashInput)) {
+            $cargoHashInput = $sha
+          }
+
+          $cargoHash = [System.Convert]::ToHexString(
+            [System.Security.Cryptography.SHA512]::HashData(
+              [System.Text.Encoding]::UTF8.GetBytes($cargoHashInput)
+            )
+          ).Substring(0, 20)
+
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+          "short=$short" >> $env:GITHUB_OUTPUT
+          "ref=$requestedRef" >> $env:GITHUB_OUTPUT
+          "source_mode=$sourceMode" >> $env:GITHUB_OUTPUT
+          "vcpkg_hash=$vcpkgHash" >> $env:GITHUB_OUTPUT
+          "vcpkg_baseline=$vcpkgBaseline" >> $env:GITHUB_OUTPUT
+          "cargo_hash=$cargoHash" >> $env:GITHUB_OUTPUT
+
+          Write-Host "Requested ref: $requestedRef"
+          Write-Host "Resolved ref: $ref"
+          Write-Host "Upstream SHA: $sha"
+          Write-Host "Source mode: $sourceMode"
+          Write-Host "vcpkg hash: $vcpkgHash"
+          Write-Host "Latest vcpkg baseline: $vcpkgBaseline"
+          Write-Host "Upstream vcpkg version overrides removed for latest-port experiment."
+          Write-Host "Cargo hash: $cargoHash"
+
+      # ==========================================================
+      # 3. Build environment
+      # ==========================================================
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Setup latest stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Record Rust version
+        id: rust
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $rustVersion = (rustc --version).Trim()
+          $versionKey = $rustVersion -replace '[^A-Za-z0-9._-]', '-'
+
+          "rust_version=$versionKey" >> $env:GITHUB_OUTPUT
+
+          Write-Host $rustVersion
+          cargo --version
+
+      # ==========================================================
+      # 4. Install build tools
+      # ==========================================================
+
+      - name: Install latest official build tools
+        id: tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $toolsRoot = "C:\lb\tools"
+          $downloadRoot = "C:\lb\downloads"
+
+          $headers = @{
+            "User-Agent" = "Ladybird-Windows-Build"
+            "Accept" = "application/vnd.github+json"
+          }
+
+          $hashManifest = "C:\lb\downloads\SHA512-MANIFEST.txt"
+          Remove-Item $hashManifest -Force -ErrorAction SilentlyContinue
+
+          function Get-LatestRelease {
+            param([string]$Repository)
+
+            $uri = "https://api.github.com/repos/$Repository/releases/latest"
+
+            $release = Invoke-RestMethod -Uri $uri -Headers $headers
+
+            if ($release.draft -or $release.prerelease) {
+              throw "Release is not stable: $Repository"
+            }
+
+            return $release
+          }
+
+          function Get-ReleaseAsset {
+            param(
+              [object]$Release,
+              [string]$Pattern
+            )
+
+            $asset = $Release.assets |
+              Where-Object { $_.name -match $Pattern } |
+              Select-Object -First 1
+
+            if (-not $asset) {
+              throw "Release asset not found: $Pattern"
+            }
+
+            return $asset
+          }
+
+          function Download-Asset {
+            param(
+              [object]$Asset,
+              [string]$Destination
+            )
+
+            Write-Host "Downloading $($Asset.name)"
+
+            $downloaded = $false
+
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              try {
+                Remove-Item $Destination -Force -ErrorAction SilentlyContinue
+
+                Invoke-WebRequest `
+                  -Uri $Asset.browser_download_url `
+                  -OutFile $Destination `
+                  -Headers $headers
+
+                if (
+                  -not (Test-Path $Destination) -or
+                  (Get-Item $Destination).Length -le 0
+                ) {
+                  throw "Downloaded file is missing or empty."
+                }
+
+                $downloaded = $true
+                break
+              }
+              catch {
+                Write-Warning "Download attempt $attempt failed: $_"
+                Start-Sleep -Seconds (2 * $attempt)
+              }
+            }
+
+            if (-not $downloaded) {
+              throw "Download failed after 3 attempts: $($Asset.name)"
+            }
+
+            $sha512 = (
+              Get-FileHash $Destination -Algorithm SHA512
+            ).Hash
+
+            "$sha512  $($Asset.name)" |
+              Add-Content -Path $hashManifest
+
+            if ($Asset.digest) {
+              if ($Asset.digest -match '^sha256:(?<hash>[A-Fa-f0-9]{64})$') {
+                $actual = (
+                  Get-FileHash $Destination -Algorithm SHA256
+                ).Hash
+
+                if ($actual -ne $Matches.hash) {
+                  throw "Official SHA256 digest mismatch: $($Asset.name)"
+                }
+
+                Write-Host "Official SHA256 digest verified."
+              }
+              elseif ($Asset.digest -match '^sha512:(?<hash>[A-Fa-f0-9]{128})$') {
+                $actual = (
+                  Get-FileHash $Destination -Algorithm SHA512
+                ).Hash
+
+                if ($actual -ne $Matches.hash) {
+                  throw "Official SHA512 digest mismatch: $($Asset.name)"
+                }
+
+                Write-Host "Official SHA512 digest verified."
+              }
+              else {
+                throw "Unsupported official digest format: $($Asset.digest)"
+              }
+            }
+            else {
+              Write-Warning "No official GitHub digest published for $($Asset.name). Local SHA512 recorded."
+            }
+
+            Write-Host "Local SHA512: $sha512"
+
+            return $Destination
+          }
+
+          function Install-Msi {
+            param([string]$Path)
+
+            $process = Start-Process `
+              -FilePath "msiexec.exe" `
+              -ArgumentList @(
+                "/i",
+                "`"$Path`"",
+                "/qn",
+                "/norestart"
+              ) `
+              -Wait `
+              -PassThru
+
+            if ($process.ExitCode -notin @(0, 3010)) {
+              throw "MSI installation failed: $Path"
+            }
+          }
+
+          # Select the newest stable official LLVM release that actually publishes
+          # a Windows x64 MSI. The website may announce a version before its MSI exists.
+          $llvmReleases = Invoke-RestMethod `
+            -Uri "https://api.github.com/repos/llvm/llvm-project/releases?per_page=100" `
+            -Headers $headers
+
+          $llvmCandidates = @(
+            $llvmReleases |
+              Where-Object { -not $_.draft -and -not $_.prerelease } |
+              ForEach-Object {
+                $release = $_
+                $asset = $release.assets |
+                  Where-Object { $_.name -match "^LLVM-(?<version>\d+(?:\.\d+){2,3})-win64\.msi$" } |
+                  Select-Object -First 1
+
+                if ($asset -and $asset.digest -match "^sha256:[A-Fa-f0-9]{64}$") {
+                  [pscustomobject]@{
+                    Release = $release
+                    Asset = $asset
+                    Version = [version]([regex]::Match($asset.name, "\d+(?:\.\d+){2,3}").Value)
+                  }
+                }
+              }
+          )
+
+          $llvmCandidate = $llvmCandidates |
+            Sort-Object Version -Descending |
+            Select-Object -First 1
+
+          if (-not $llvmCandidate) {
+            throw "No stable official LLVM release with a Windows x64 MSI and SHA256 digest was found."
+          }
+
+          $llvmVersion = $llvmCandidate.Version.ToString()
+          $llvmRelease = $llvmCandidate.Release
+          $llvmAsset = $llvmCandidate.Asset
+          Write-Host "Latest official LLVM Windows x64 release: $llvmVersion"
+
+          $llvmMsi = Download-Asset `
+            $llvmAsset `
+            "$downloadRoot\llvm-$llvmVersion-win64.msi"
+
+          Install-Msi $llvmMsi
+
+          $llvmBin = "C:\Program Files\LLVM\bin"
+
+          if (-not (Test-Path "$llvmBin\clang-cl.exe")) {
+            throw "LLVM clang-cl.exe missing."
+          }
+
+
+          # CMake
+
+          $cmakeRelease = Get-LatestRelease "Kitware/CMake"
+
+          $cmakeAsset = Get-ReleaseAsset `
+            $cmakeRelease `
+            '^cmake-.*-windows-x86_64\.msi$'
+
+          $cmakeMsi = Download-Asset `
+            $cmakeAsset `
+            "$downloadRoot\cmake.msi"
+
+          Install-Msi $cmakeMsi
+
+          $cmakeBin = "C:\Program Files\CMake\bin"
+
+          if (-not (Test-Path "$cmakeBin\cmake.exe")) {
+            throw "CMake missing."
+          }
+
+          # Ninja
+
+          $ninjaRelease = Get-LatestRelease "ninja-build/ninja"
+
+          $ninjaAsset = Get-ReleaseAsset `
+            $ninjaRelease `
+            '^ninja-win\.zip$'
+
+          $ninjaZip = Download-Asset `
+            $ninjaAsset `
+            "$downloadRoot\ninja.zip"
+
+          $ninjaDir = "$toolsRoot\ninja"
+
+          New-Item -ItemType Directory -Force -Path $ninjaDir | Out-Null
+          Expand-Archive $ninjaZip $ninjaDir -Force
+
+          if (-not (Test-Path "$ninjaDir\ninja.exe")) {
+            throw "Ninja executable missing."
+          }
+
+          # NASM
+
+          $nasmIndex = Invoke-WebRequest `
+            -Uri "https://www.nasm.us/pub/nasm/releasebuilds/"
+
+          $nasmVersions = [regex]::Matches(
+            $nasmIndex.Content,
+            'href="(?<version>\d+(?:\.\d+){1,2})/"'
+          ) | ForEach-Object {
+            $_.Groups["version"].Value
+          } | Sort-Object {
+            [version]$_
+          } -Descending
+
+          if (-not $nasmVersions) {
+            throw "Unable to determine NASM version."
+          }
+
+          $nasmVersion = $nasmVersions[0]
+
+          $nasmUrl = "https://www.nasm.us/pub/nasm/releasebuilds/$nasmVersion/win64/nasm-$nasmVersion-win64.zip"
+          $nasmZip = "$downloadRoot\nasm.zip"
+
+          Invoke-WebRequest -Uri $nasmUrl -OutFile $nasmZip
+
+          if (
+            -not (Test-Path $nasmZip) -or
+            (Get-Item $nasmZip).Length -le 0
+          ) {
+            throw "NASM download failed."
+          }
+
+          $nasmHash = (
+            Get-FileHash $nasmZip -Algorithm SHA512
+          ).Hash
+
+          "$nasmHash  nasm-$nasmVersion-win64.zip" |
+            Add-Content -Path $hashManifest
+
+          $nasmDir = "$toolsRoot\nasm"
+          New-Item -ItemType Directory -Force -Path $nasmDir | Out-Null
+          Expand-Archive $nasmZip $nasmDir -Force
+
+          $nasmExe = Get-ChildItem $nasmDir `
+            -Filter nasm.exe `
+            -Recurse |
+            Select-Object -First 1
+
+          if (-not $nasmExe) {
+            throw "NASM executable missing."
+          }
+
+          $nasmBin = $nasmExe.Directory.FullName
+
+          # pkgconf
+
+          $pkgRelease = Get-LatestRelease "pkgconf/pkgconf"
+
+          $pkgAsset = Get-ReleaseAsset `
+            $pkgRelease `
+            '^pkgconf-x64-.*\.msi$'
+
+          $pkgMsi = Download-Asset `
+            $pkgAsset `
+            "$downloadRoot\pkgconf.msi"
+
+          Install-Msi $pkgMsi
+
+          $pkgExe = Get-Command pkgconf.exe -ErrorAction SilentlyContinue
+
+          if ($pkgExe) {
+            $pkgExePath = $pkgExe.Source
+          }
+          else {
+            $pkgExeFile = Get-ChildItem "C:\Program Files" `
+              -Filter pkgconf.exe `
+              -Recurse `
+              -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+
+            if (-not $pkgExeFile) {
+              throw "pkgconf.exe missing."
+            }
+
+            $pkgExePath = $pkgExeFile.FullName
+          }
+
+          $pkgBin = Split-Path $pkgExePath -Parent
+
+          if (-not (Test-Path "$pkgBin\pkg-config.exe")) {
+            Copy-Item $pkgExePath "$pkgBin\pkg-config.exe" -Force
+          }
+
+          # Inno Setup
+
+          $innoRelease = Get-LatestRelease "jrsoftware/issrc"
+
+          $innoAsset = Get-ReleaseAsset `
+            $innoRelease `
+            '^innosetup-[0-9.]+-x64\.exe$'
+
+          $innoExe = Download-Asset `
+            $innoAsset `
+            "$downloadRoot\innosetup.exe"
+
+          $innoDir = "$toolsRoot\InnoSetup"
+
+          $innoArgs = @(
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/SP-",
+            "/DIR=`"$innoDir`""
+          )
+
+          $innoProcess = Start-Process `
+            -FilePath $innoExe `
+            -ArgumentList $innoArgs `
+            -Wait `
+            -PassThru
+
+          if ($innoProcess.ExitCode -ne 0) {
+            throw "Inno Setup installation failed."
+          }
+
+          if (-not (Test-Path "$innoDir\ISCC.exe")) {
+            throw "ISCC.exe missing."
+          }
+
+          # sccache
+
+          $sccacheRelease = Get-LatestRelease "mozilla/sccache"
+
+          $sccacheAsset = Get-ReleaseAsset `
+            $sccacheRelease `
+            '^sccache-v.*-x86_64-pc-windows-msvc\.zip$'
+
+          $sccacheZip = Download-Asset `
+            $sccacheAsset `
+            "$downloadRoot\sccache.zip"
+
+          $sccacheDir = "$toolsRoot\sccache"
+
+          New-Item -ItemType Directory -Force -Path $sccacheDir | Out-Null
+          Expand-Archive $sccacheZip $sccacheDir -Force
+
+          $sccacheExe = Get-ChildItem $sccacheDir `
+            -Filter sccache.exe `
+            -Recurse |
+            Select-Object -First 1
+
+          if (-not $sccacheExe) {
+            throw "sccache.exe missing."
+          }
+
+          Copy-Item $sccacheExe.FullName "$sccacheDir\sccache.exe" -Force
+          $sccacheBin = $sccacheDir
+
+          # PATH
+
+          $paths = @(
+            $llvmBin,
+            $cmakeBin,
+            $ninjaDir,
+            $nasmBin,
+            $pkgBin,
+            $innoDir,
+            $sccacheBin
+          )
+
+          foreach ($path in $paths) {
+            $path >> $env:GITHUB_PATH
+            $env:PATH = "$path;$env:PATH"
+          }
+
+          # Versions
+
+          $cmakeVersion = $cmakeRelease.tag_name -replace '^v', ''
+          $ninjaVersion = (& ninja --version).Trim()
+          $pkgVersion = (& pkgconf --version).Trim()
+          $sccacheVersion = (& sccache --version).Trim()
+
+          "llvm_version=$llvmVersion" >> $env:GITHUB_OUTPUT
+          "cmake_version=$cmakeVersion" >> $env:GITHUB_OUTPUT
+          "ninja_version=$ninjaVersion" >> $env:GITHUB_OUTPUT
+          "nasm_version=$nasmVersion" >> $env:GITHUB_OUTPUT
+          "pkgconf_version=$pkgVersion" >> $env:GITHUB_OUTPUT
+          "inno_version=$($innoRelease.tag_name)" >> $env:GITHUB_OUTPUT
+          "sccache_version=$sccacheVersion" >> $env:GITHUB_OUTPUT
+
+          Write-Host "LLVM: $llvmVersion"
+          Write-Host "CMake: $cmakeVersion"
+          Write-Host "Ninja: $ninjaVersion"
+          Write-Host "NASM: $nasmVersion"
+          Write-Host "pkgconf: $pkgVersion"
+          Write-Host "Inno Setup: $($innoRelease.tag_name)"
+          Write-Host "sccache: $sccacheVersion"
+
+          clang-cl --version
+          cmake --version
+          ninja --version
+          nasm -v
+          pkg-config --version
+          sccache --version
+
+      - name: Install latest official vcpkg tool
+        id: vcpkg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $root = "C:\\lb\\tools\\vcpkg"
+          if (Test-Path $root) {
+            Remove-Item $root -Recurse -Force
+          }
+
+          git init $root
+          if ($LASTEXITCODE -ne 0) {
+            throw "Unable to initialize vcpkg checkout."
+          }
+
+          git -C $root remote add origin https://github.com/microsoft/vcpkg.git
+          if ($LASTEXITCODE -ne 0) {
+            throw "Unable to configure official vcpkg remote."
+          }
+
+          git -C $root fetch --depth=1 origin master
+          if ($LASTEXITCODE -ne 0) {
+            throw "Unable to fetch latest official vcpkg master."
+          }
+
+          git -C $root checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) {
+            throw "Unable to checkout latest official vcpkg."
+          }
+
+          $vcpkgCommit = (git -C $root rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $vcpkgCommit -notmatch '^[0-9a-f]{40}
+
+      - name: Verify Windows build tools and short paths
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          foreach ($command in @(
+            "ninja.exe",
+            "clang-cl.exe",
+            "cmake.exe",
+            "rc.exe",
+            "sccache.exe",
+            "nasm.exe",
+            "pkgconf.exe",
+            "vcpkg.exe"
+          )) {
+            if (-not (Get-Command $command -ErrorAction SilentlyContinue)) {
+              throw "Required command missing: $command"
+            }
+          }
+
+          if (-not (Test-Path "C:\lb\tools\sccache\sccache.exe")) {
+            throw "sccache executable missing."
+          }
+
+          if ($env:TMP -ne "C:\lb\tmp") {
+            throw "TMP is not using the short path."
+          }
+
+          if ($env:TEMP -ne "C:\lb\tmp") {
+            throw "TEMP is not using the short path."
+          }
+
+          if ($env:VCPKG_ROOT -ne "C:\\lb\\tools\\vcpkg" -or
+              -not (Test-Path "$env:VCPKG_ROOT\\vcpkg.exe" -PathType Leaf)) {
+            throw "Latest official vcpkg tool is not active."
+          }
+
+          Write-Host "All build tools found."
+          Write-Host "Latest vcpkg tool: $(& vcpkg version)"
+          Write-Host "Short paths verified."
+
+
+      # ==========================================================
+      # 6. Restore caches
+      # ==========================================================
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: C:\lb\cache\vcpkg
+          key: ladybird-vcpkg-latest-${{ runner.os }}-x64-v3-${{ steps.vcpkg.outputs.vcpkg_commit }}-${{ steps.upstream.outputs.vcpkg_baseline }}-${{ steps.upstream.outputs.vcpkg_hash }}-${{ steps.tools.outputs.llvm_version }}
+
+      - name: Restore Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: C:\lb\cache\cargo
+          key: ladybird-cargo-${{ runner.os }}-${{ steps.rust.outputs.rust_version }}-${{ steps.upstream.outputs.cargo_hash }}
+          restore-keys: |
+            ladybird-cargo-${{ runner.os }}-${{ steps.rust.outputs.rust_version }}-
+
+      - name: Restore sccache cache
+        uses: actions/cache@v4
+        with:
+          path: C:\lb\cache\sccache
+          key: ladybird-sccache-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}-${{ steps.upstream.outputs.short }}
+          restore-keys: |
+            ladybird-sccache-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}-
+            ladybird-sccache-${{ runner.os }}-x64-v3-
+
+      # ==========================================================
+      # 6.5. Connect vcpkg binary cache
+      # ==========================================================
+
+      - name: Configure vcpkg binary cache
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $cache = "C:\lb\cache\vcpkg"
+
+          New-Item -ItemType Directory -Force -Path $cache | Out-Null
+
+          # Ladybird adds its own binary cache source.
+          # This adds the GitHub Actions persistent cache as an additional source.
+          "VCPKG_BINARY_SOURCES=files,C:/lb/cache/vcpkg,readwrite" >> $env:GITHUB_ENV
+
+          Write-Host "vcpkg binary cache configured."
+          Write-Host "Cache directory: $cache"
+
+      # ==========================================================
+      # 7. Configure sccache
+      # ==========================================================
+
+      - name: Configure sccache for C C++ and Rust
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $sccache = "C:\lb\tools\sccache\sccache.exe"
+
+          if (-not (Test-Path $sccache)) {
+            throw "sccache executable missing."
+          }
+
+          "RUSTC_WRAPPER=$sccache" >> $env:GITHUB_ENV
+          "SCCACHE_DIR=C:\lb\cache\sccache" >> $env:GITHUB_ENV
+          "SCCACHE_CACHE_SIZE=4G" >> $env:GITHUB_ENV
+          "CCACHE_DISABLE=1" >> $env:GITHUB_ENV
+
+          & $sccache --start-server
+          if ($LASTEXITCODE -ne 0) {
+            throw "Unable to start sccache server."
+          }
+
+          & $sccache --zero-stats
+          if ($LASTEXITCODE -ne 0) {
+            throw "Unable to reset sccache statistics."
+          }
+
+          Write-Host "sccache server started."
+
+
+      # ==========================================================
+      # 8. Patch upstream build configuration
+      # ==========================================================
+
+      - name: Apply Windows fixes and performance configuration
+        shell: pwsh
+        working-directory: C:\lb\src
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # --------------------------------------------------------
+          # FontSkia.cpp patch
+          # --------------------------------------------------------
+
+          $fontPath = "Services/Compositor/FontSkia.cpp"
+
+          if (-not (Test-Path $fontPath)) {
+            throw "FontSkia.cpp missing."
+          }
+
+          $fontContent = Get-Content $fontPath -Raw
+
+          $fontPattern = '(?m)^([ \t]*)static bool s_use_test_font_rendering\s*\{\s*false\s*\};[ \t]*$'
+
+          $fontMatches = [regex]::Matches($fontContent, $fontPattern)
+
+          if ($fontMatches.Count -eq 1) {
+            $fontContent = [regex]::Replace(
+              $fontContent,
+              $fontPattern,
+              '${1}[[maybe_unused]] static bool s_use_test_font_rendering { false };'
+            )
+          }
+          elseif ($fontMatches.Count -gt 1) {
+            throw "Multiple s_use_test_font_rendering declarations found."
+          }
+          elseif (
+            $fontContent -notmatch '(?m)^\s*\[\[maybe_unused\]\]\s+static bool s_use_test_font_rendering'
+          ) {
+            throw "Unable to locate expected FontSkia.cpp declaration."
+          }
+
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) $fontPath),
+            $fontContent,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          # --------------------------------------------------------
+          # Use one consistent x86-64-v3 target for Ladybird and vcpkg dependencies.
+          # This intentionally requires CPUs supporting the x86-64-v3 feature level.
+          # --------------------------------------------------------
+
+          $cpuPath = "Meta/CMake/compile_options.cmake"
+          $tripletPath = "Meta/CMake/vcpkg/release-triplets/x64-windows.cmake"
+
+          foreach ($path in @($cpuPath, $tripletPath)) {
+            if (-not (Test-Path $path)) {
+              throw "Required upstream x64 build configuration missing: $path"
+            }
+          }
+
+          $cpuContent = Get-Content $cpuPath -Raw
+          $tripletContent = Get-Content $tripletPath -Raw
+
+          if ($cpuContent -notmatch '-march=x86-64-v2' -or
+              $cpuContent -notmatch '-Ctarget-cpu=x86-64-v2') {
+            throw "Expected upstream x86-64-v2 baseline settings were not found."
+          }
+
+          # Upstream defaults to x86-64-v2; raise both native code generators to x86-64-v3.
+          # C++/C uses Clang's -march and Rust uses rustc's matching target-cpu.
+          $cpuContent = $cpuContent.Replace('-march=x86-64-v2', '-march=x86-64-v3')
+          $cpuContent = $cpuContent.Replace('-Ctarget-cpu=x86-64-v2', '-Ctarget-cpu=x86-64-v3')
+          [System.IO.File]::WriteAllText(
+            $cpuPath,
+            $cpuContent,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          if ($cpuContent -match '-march=x86-64-v2| -Ctarget-cpu=x86-64-v2|mpclmul' -or
+              $tripletContent -match 'x86-64-v2|mpclmul') {
+            throw "Unexpected lower baseline or unsupported PCLMUL flag remains."
+          }
+
+          if ($cpuContent -notmatch '-march=x86-64-v3' -or
+              $cpuContent -notmatch '-Ctarget-cpu=x86-64-v3') {
+            throw "x86-64-v3 CPU target patch did not apply to both C++ and Rust."
+          }
+
+          # vcpkg builds third-party C/C++ dependencies separately from Ladybird.
+          # Apply the same ISA baseline inside the triplet, not just the main build.
+          # vcpkg invokes clang-cl through its MSVC-compatible driver interface.
+          # Route Clang-only ISA flags through /clang: to avoid cl.exe option parsing.
+          if ($tripletContent -notmatch 'VCPKG_C_FLAGS.*?/clang:-march=x86-64-v3') {
+            $tripletContent = $tripletContent.TrimEnd() + @'
+
+          string(APPEND VCPKG_C_FLAGS " /clang:-march=x86-64-v3")
+          string(APPEND VCPKG_CXX_FLAGS " /clang:-march=x86-64-v3")
+          '@ + "`r`n"
+          }
+
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) $tripletPath),
+            $tripletContent,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          $verifyTriplet = Get-Content $tripletPath -Raw
+          if ($verifyTriplet -notmatch 'VCPKG_C_FLAGS.*?/clang:-march=x86-64-v3' -or
+              $verifyTriplet -notmatch 'VCPKG_CXX_FLAGS.*?/clang:-march=x86-64-v3') {
+            throw "vcpkg C/C++ flags are not correctly configured for clang-cl x86-64-v3."
+          }
+
+          Write-Host "x86-64-v3 verified for Ladybird C++/Rust and vcpkg C/C++ dependencies."
+
+          # --------------------------------------------------------
+          # Windows CMake preset patch
+          # --------------------------------------------------------
+
+          $presetPath = "Meta/CMake/presets/CMakeWindowsPresets.json"
+
+          if (-not (Test-Path $presetPath)) {
+            throw "CMakeWindowsPresets.json missing."
+          }
+
+          $presets = Get-Content $presetPath -Raw |
+            ConvertFrom-Json -AsHashtable
+
+          $windowsBase = $presets.configurePresets |
+            Where-Object { $_.name -eq "windows_base" } |
+            Select-Object -First 1
+
+          if (-not $windowsBase) {
+            throw "windows_base configure preset missing."
+          }
+
+          if (-not $windowsBase.cacheVariables) {
+            $windowsBase.cacheVariables = @{}
+          }
+
+          $windowsBase.cacheVariables["LADYBIRD_BASELINE_CPU_TARGET"] = "ON"
+          $windowsBase.cacheVariables["CMAKE_C_COMPILER_LAUNCHER"] = "C:/lb/tools/sccache/sccache.exe"
+          $windowsBase.cacheVariables["CMAKE_CXX_COMPILER_LAUNCHER"] = "C:/lb/tools/sccache/sccache.exe"
+          $windowsBase.cacheVariables["CMAKE_INSTALL_PREFIX"] = "C:/lb/stage"
+
+          $optimization = "${{ inputs.optimization }}"
+          if ($optimization -notin @("baseline", "thinlto")) {
+            throw "Unsupported optimization mode: $optimization"
+          }
+
+          if ($optimization -eq "thinlto") {
+            foreach ($key in @(
+              "CMAKE_C_FLAGS",
+              "CMAKE_CXX_FLAGS",
+              "CMAKE_EXE_LINKER_FLAGS",
+              "CMAKE_SHARED_LINKER_FLAGS"
+            )) {
+              $current = [string]$windowsBase.cacheVariables[$key]
+              if ($current -notmatch '(?i)-flto=thin') {
+                $windowsBase.cacheVariables[$key] = ($current + " /clang:-flto=thin").Trim()
+              }
+            }
+            Write-Host "ThinLTO enabled for C/C++ compilation and linking."
+          }
+          else {
+            Write-Host "x86-64-v3 Release target selected."
+          }
+
+          $json = ConvertTo-Json -InputObject $presets -Depth 100
+
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) $presetPath),
+            $json,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          # --------------------------------------------------------
+          # Verify preset JSON
+          # --------------------------------------------------------
+
+          $verify = Get-Content $presetPath -Raw |
+            ConvertFrom-Json -AsHashtable
+
+          $verifyWindows = $verify.configurePresets |
+            Where-Object { $_.name -eq "windows_base" } |
+            Select-Object -First 1
+
+          if ($verifyWindows.cacheVariables["LADYBIRD_BASELINE_CPU_TARGET"] -ne "ON") {
+            throw "Ladybird baseline CPU target option is not ON."
+          }
+
+          if ($verifyWindows.cacheVariables["CMAKE_C_COMPILER_LAUNCHER"] -ne "C:/lb/tools/sccache/sccache.exe") {
+            throw "C compiler launcher configuration failed."
+          }
+
+          if ($verifyWindows.cacheVariables["CMAKE_CXX_COMPILER_LAUNCHER"] -ne "C:/lb/tools/sccache/sccache.exe") {
+            throw "C++ compiler launcher configuration failed."
+          }
+
+          if ($verifyWindows.cacheVariables["CMAKE_INSTALL_PREFIX"] -ne "C:/lb/stage") {
+            throw "Install prefix configuration failed."
+          }
+
+          Write-Host "Windows preset patched successfully."
+          Write-Host "Main Ladybird CPU target: x86-64-v3."
+          Write-Host "vcpkg dependency CPU target: x86-64-v3."
+
+      # ==========================================================
+      # 9. Build and install
+      # ==========================================================
+
+      - name: Free disk space before Ladybird build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+
+          function Get-FreeSpaceGB {
+            $drive = Get-PSDrive C
+            return [math]::Round($drive.Free / 1GB, 2)
+          }
+
+          $before = Get-FreeSpaceGB
+          Write-Host "Free space before cleanup: $before GB"
+
+          $cleanupPaths = @(
+            "C:\Program Files\Android",
+            "C:\Program Files\Docker",
+            "C:\Program Files\MySQL",
+            "C:\Program Files\MongoDB",
+            "C:\Program Files\R",
+            "C:\Program Files\Microsoft SQL Server",
+            "C:\hostedtoolcache\windows\go",
+            "C:\hostedtoolcache\windows\Ruby",
+            "C:\hostedtoolcache\windows\Java_Temurin-Hotspot_jdk",
+            "C:\hostedtoolcache\windows\stack",
+            "C:\ghcup",
+            "C:\mingw64"
+          )
+
+          foreach ($path in $cleanupPaths) {
+            if (Test-Path $path) {
+              Write-Host "Removing unused software: $path"
+              Remove-Item $path -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          $tempPaths = @(
+            "C:\Users\runneradmin\AppData\Local\Temp",
+            "C:\Windows\Temp"
+          )
+
+          foreach ($path in $tempPaths) {
+            if (Test-Path $path) {
+              Get-ChildItem $path -Force -ErrorAction SilentlyContinue |
+                Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          $after = Get-FreeSpaceGB
+          Write-Host "Free space after cleanup: $after GB"
+          Write-Host "Disk space recovered: $([math]::Round($after - $before, 2)) GB"
+
+          if ($after -lt 15) {
+            Write-Warning "Less than 15 GB free before compilation."
+          }
+
+
+      - name: Build and install Ladybird
+        shell: pwsh
+        working-directory: C:\lb\src
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $jobs = 2
+
+          Write-Host "Upstream commit: ${{ steps.upstream.outputs.sha }}"
+          Write-Host "Build jobs: $jobs"
+
+          clang-cl --version
+          cmake --version
+          ninja --version
+          rustc --version
+          sccache --version
+
+          python Meta/ladybird.py install --jobs "$jobs"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Official Ladybird build/install failed."
+          }
+
+          Write-Host "Ladybird build command completed."
+
+          $buildDir = "C:\lb\src\Build\release"
+          $cacheFile = "$buildDir\CMakeCache.txt"
+          $ninjaFile = "$buildDir\build.ninja"
+
+          if (-not (Test-Path $cacheFile)) {
+            throw "CMakeCache.txt missing."
+          }
+
+          if (-not (Test-Path $ninjaFile)) {
+            throw "build.ninja missing."
+          }
+
+          # Parse CMakeCache by variable name.
+          # Do not require a specific cache type such as STRING.
+
+          $cacheValues = @{}
+
+          foreach ($line in Get-Content $cacheFile) {
+            if ($line -match '^([^:#=]+):[^=]*=(.*)$') {
+              $cacheValues[$Matches[1]] = $Matches[2].Trim()
+            }
+          }
+
+          if ($cacheValues["LADYBIRD_BASELINE_CPU_TARGET"] -ne "ON") {
+            throw "LADYBIRD_BASELINE_CPU_TARGET is not ON."
+          }
+
+          function Normalize-CMakePath {
+            param([string]$Value)
+
+            if ($null -eq $Value) {
+              return ""
+            }
+
+            return $Value.Trim().Trim('"').Replace('\', '/').TrimEnd('/').ToLowerInvariant()
+          }
+
+          $expectedSccache = "c:/lb/tools/sccache/sccache.exe"
+
+          $actualC = Normalize-CMakePath $cacheValues["CMAKE_C_COMPILER_LAUNCHER"]
+          $actualCxx = Normalize-CMakePath $cacheValues["CMAKE_CXX_COMPILER_LAUNCHER"]
+
+          if ($actualC -ne $expectedSccache) {
+            throw "C compiler launcher mismatch. Actual: $actualC"
+          }
+
+          if ($actualCxx -ne $expectedSccache) {
+            throw "C++ compiler launcher mismatch. Actual: $actualCxx"
+          }
+
+          $actualInstall = Normalize-CMakePath $cacheValues["CMAKE_INSTALL_PREFIX"]
+
+          if ($actualInstall -ne "c:/lb/stage") {
+            throw "CMake install prefix mismatch. Actual: $actualInstall"
+          }
+
+          $ninjaContent = Get-Content $ninjaFile -Raw
+
+          if ($ninjaContent -notmatch '(?i)sccache\.exe') {
+            throw "Ninja rules do not contain sccache."
+          }
+
+          if ($ninjaContent -match 'x86-64-v2|mpclmul' -or $ninjaContent -notmatch 'x86-64-v3') {
+            throw "Ninja rules are missing x86-64-v3 or contain an unexpected PCLMUL flag."
+          }
+
+          $optimization = "${{ inputs.optimization }}"
+          if ($optimization -eq "thinlto") {
+            if ($cacheValues["CMAKE_CXX_FLAGS"] -notmatch '(?i)-flto=thin' -or
+                $cacheValues["CMAKE_EXE_LINKER_FLAGS"] -notmatch '(?i)-flto=thin' -or
+                $ninjaContent -notmatch '(?i)flto=thin') {
+              throw "ThinLTO flags missing from CMakeCache or Ninja rules."
+            }
+          }
+          elseif ($cacheValues["CMAKE_CXX_FLAGS"] -match '(?i)-flto=thin' -or
+                  $cacheValues["CMAKE_EXE_LINKER_FLAGS"] -match '(?i)-flto=thin') {
+            throw "Baseline build unexpectedly contains ThinLTO flags."
+          }
+
+          if ($ninjaContent -match '-march=native|x86-64-v2|mpclmul') {
+            throw "Host-specific, lower-baseline, or unsupported CPU flags found in Ninja rules."
+          }
+
+          if ($ninjaContent -notmatch '-march=x86-64-v3' -or
+              $ninjaContent -notmatch 'target-cpu=x86-64-v3') {
+            throw "x86-64-v3 compile targets for C++ and Rust are missing from generated build rules."
+          }
+
+          Write-Host "x86-64-v3 C++ and Rust compile targets verified."
+          Write-Host "CMake cache verification passed."
+          Write-Host "C/C++ sccache launchers verified."
+          Write-Host "x86-64-v3 CPU target verified."
+
+          # --------------------------------------------------------
+          # Prepare runtime stage.
+          # Prefer CMake install output.
+          # If upstream's install target did not populate the prefix,
+          # copy the actual deployed runtime directory.
+          # --------------------------------------------------------
+
+          $browser = "C:\lb\stage\bin\ladybird.exe"
+
+          if (-not (Test-Path $browser)) {
+            $buildBin = "$buildDir\bin"
+
+            if (-not (Test-Path "$buildBin\ladybird.exe")) {
+              throw "ladybird.exe missing from both install prefix and build output."
+            }
+
+            New-Item -ItemType Directory -Force -Path "C:\lb\stage\bin" | Out-Null
+
+            Copy-Item "$buildBin\*" "C:\lb\stage\bin" -Recurse -Force
+
+            Write-Host "Runtime copied from actual build output."
+          }
+
+          if (-not (Test-Path $browser)) {
+            throw "Unable to prepare staged ladybird.exe."
+          }
+
+          Write-Host "Staged browser: $browser"
+
+
+      # ==========================================================
+      # 10. Prepare lb-win style runtime package
+      # ==========================================================
+
+      - name: Prepare Ladybird runtime package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $stage = "C:\lb\stage"
+          $build = "C:\lb\src\Build"
+          $bin = "$stage\bin"
+          $browser = "$bin\ladybird.exe"
+
+          if (-not (Test-Path $browser)) {
+            throw "ladybird.exe missing from runtime stage."
+          }
+
+          New-Item -ItemType Directory -Force -Path $bin | Out-Null
+
+          # --------------------------------------------------------
+          # 1. Verify CMake install manifest
+          # --------------------------------------------------------
+
+          $manifests = @(
+            Get-ChildItem $build -Filter install_manifest.txt -File -Recurse `
+              -ErrorAction SilentlyContinue
+          )
+
+          $manifest = $null
+
+          foreach ($candidate in $manifests) {
+            $content = Get-Content $candidate.FullName -Raw
+
+            if ($content -match '(?i)C:\\lb\\stage|C:/lb/stage') {
+              $manifest = $candidate
+              break
+            }
+          }
+
+          if (-not $manifest) {
+            throw "CMake install manifest for C:\lb\stage was not found."
+          }
+
+          $stageRoot = [System.IO.Path]::GetFullPath($stage).TrimEnd('\') + '\'
+
+          $manifestFiles = @(
+            Get-Content $manifest.FullName |
+              Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+          )
+
+          foreach ($entry in $manifestFiles) {
+            $full = [System.IO.Path]::GetFullPath($entry.Trim())
+
+            if (-not $full.StartsWith(
+              $stageRoot,
+              [System.StringComparison]::OrdinalIgnoreCase
+            )) {
+              throw "Install manifest contains an external path: $full"
+            }
+
+            if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+              throw "Installed file missing: $full"
+            }
+          }
+
+          Write-Host "Install manifest verified: $($manifestFiles.Count) files."
+
+          # --------------------------------------------------------
+          # 2. Remove development-only files
+          # --------------------------------------------------------
+
+          if (Test-Path "$stage\include") {
+            Remove-Item "$stage\include" -Recurse -Force
+            Write-Host "Removed development include directory."
+          }
+
+          foreach ($directoryName in @("Ladybird", "Lagom")) {
+            $directory = Join-Path "$stage\share" $directoryName
+
+            if (Test-Path $directory) {
+              Get-ChildItem $directory -Filter "*.cmake" -File -Recurse |
+                Remove-Item -Force
+            }
+          }
+
+          $developmentExtensions = @(
+            ".c", ".cc", ".cpp", ".cxx",
+            ".h", ".hh", ".hpp", ".hxx",
+            ".rs", ".obj", ".lib", ".exp",
+            ".ilk", ".idb", ".pch", ".pdb"
+          )
+
+          $developmentNames = @(
+            "BUILD-INFO.txt",
+            "Start-Ladybird.cmd"
+          )
+
+          Get-ChildItem $stage -File -Recurse |
+            Where-Object {
+              $developmentExtensions -contains $_.Extension.ToLowerInvariant() -or
+              $developmentNames -contains $_.Name
+            } |
+            Remove-Item -Force
+
+          # --------------------------------------------------------
+          # 3. Move helper executables from libexec to bin
+          # --------------------------------------------------------
+
+          $libexec = "$stage\libexec"
+
+          if (Test-Path $libexec) {
+            $helperExecutables = @(
+              Get-ChildItem $libexec -Filter "*.exe" -File -Recurse
+            )
+
+            foreach ($helper in $helperExecutables) {
+              $destination = Join-Path $bin $helper.Name
+
+              if (Test-Path $destination) {
+                $sourceHash = (Get-FileHash $helper.FullName -Algorithm SHA256).Hash
+                $targetHash = (Get-FileHash $destination -Algorithm SHA256).Hash
+
+                if ($sourceHash -ne $targetHash) {
+                  throw "Different helper executable already exists: $($helper.Name)"
+                }
+
+                Remove-Item $helper.FullName -Force
+              }
+              else {
+                Move-Item -LiteralPath $helper.FullName -Destination $destination
+              }
+
+              Write-Host "Helper executable: $($helper.Name)"
+            }
+
+            Remove-Item $libexec -Recurse -Force
+          }
+
+          if (-not (Test-Path "$bin\ladybird.exe")) {
+            throw "Main Ladybird executable is missing."
+          }
+
+          # The driver is part of the expected Windows runtime package.
+          if (-not (Test-Path "$bin\ladybird-driver.exe")) {
+            throw "Required ladybird-driver.exe is missing from the package."
+          }
+
+          # --------------------------------------------------------
+          # 4. Discover Qt plugin directories
+          # --------------------------------------------------------
+
+          $pluginDirectoryNames = @(
+            "platforms",
+            "imageformats",
+            "position",
+            "styles",
+            "tls",
+            "sqldrivers",
+            "networkinformation",
+            "iconengines",
+            "printsupport",
+            "generic",
+            "multimedia",
+            "webview"
+          )
+
+          Write-Host "Qt plugin directories are preserved."
+          Write-Host "Common DLL dependencies will be placed in bin."
+
+          # --------------------------------------------------------
+          # 5. Copy vcpkg runtime DLLs into bin
+          # --------------------------------------------------------
+
+          function Copy-DllToBin {
+            param(
+              [string]$Source,
+              [string]$Destination
+            )
+
+            if (-not (Test-Path $Source -PathType Leaf)) {
+              throw "DLL source file missing: $Source"
+            }
+
+            if (Test-Path $Destination -PathType Leaf) {
+              $sourceHash = (Get-FileHash $Source -Algorithm SHA256).Hash
+              $targetHash = (Get-FileHash $Destination -Algorithm SHA256).Hash
+
+              if ($sourceHash -ne $targetHash) {
+                throw "Conflicting DLL versions detected: $(Split-Path $Destination -Leaf)"
+              }
+
+              return
+            }
+
+            Copy-Item -LiteralPath $Source -Destination $Destination
+
+            $sourceHash = (Get-FileHash $Source -Algorithm SHA256).Hash
+            $targetHash = (Get-FileHash $Destination -Algorithm SHA256).Hash
+
+            if ($sourceHash -ne $targetHash) {
+              throw "DLL copy verification failed: $Source"
+            }
+          }
+
+          $vcpkgBinDirectories = @(
+            Get-ChildItem $build -Directory -Filter "bin" -Recurse `
+              -ErrorAction SilentlyContinue |
+              Where-Object {
+                $_.FullName -match '(?i)vcpkg_installed[\\/]x64-windows[\\/]bin$'
+              }
+          )
+
+          foreach ($vcpkgBin in $vcpkgBinDirectories) {
+            Write-Host "Using vcpkg runtime directory: $($vcpkgBin.FullName)"
+
+            Get-ChildItem $vcpkgBin.FullName -Filter "*.dll" -File |
+              ForEach-Object {
+                Copy-DllToBin `
+                  -Source $_.FullName `
+                  -Destination (Join-Path $bin $_.Name)
+              }
+          }
+
+          # --------------------------------------------------------
+          # 6. Flatten duplicate runtime DLLs into bin
+          #
+          # Keep actual Qt plugin DLLs in their plugin directories.
+          # Move ordinary dependency DLLs to bin.
+          # Identical copies are removed after SHA256 verification.
+          # --------------------------------------------------------
+
+          $nestedDlls = @(
+            Get-ChildItem $bin -Filter "*.dll" -File -Recurse |
+              Where-Object {
+                $_.DirectoryName -ne $bin
+              }
+          )
+
+          foreach ($dllFile in $nestedDlls) {
+            $relativeDirectory = $dllFile.Directory.Name.ToLowerInvariant()
+            $isPluginDirectory = $pluginDirectoryNames -contains $relativeDirectory
+            $isQtPlugin = $isPluginDirectory -and
+              $dllFile.Name -match '(?i)^q.*\.dll$'
+
+            $destination = Join-Path $bin $dllFile.Name
+
+            if ($isQtPlugin) {
+              if (Test-Path $destination -PathType Leaf) {
+                $pluginHash = (Get-FileHash $dllFile.FullName -Algorithm SHA256).Hash
+                $rootHash = (Get-FileHash $destination -Algorithm SHA256).Hash
+
+                if ($pluginHash -ne $rootHash) {
+                  throw "Qt plugin conflicts with a bin DLL: $($dllFile.Name)"
+                }
+
+                Remove-Item $destination -Force
+              }
+
+              Write-Host "Keeping Qt plugin: $($dllFile.FullName)"
+              continue
+            }
+
+            if (Test-Path $destination -PathType Leaf) {
+              $sourceHash = (Get-FileHash $dllFile.FullName -Algorithm SHA256).Hash
+              $targetHash = (Get-FileHash $destination -Algorithm SHA256).Hash
+
+              if ($sourceHash -ne $targetHash) {
+                throw "Different DLL versions found in separate folders: $($dllFile.Name)"
+              }
+
+              Remove-Item $dllFile.FullName -Force
+              Write-Host "Removed identical DLL copy: $($dllFile.Name)"
+            }
+            else {
+              Move-Item -LiteralPath $dllFile.FullName -Destination $destination
+              Write-Host "Moved dependency to bin: $($dllFile.Name)"
+            }
+          }
+
+          # --------------------------------------------------------
+          # 7. Discover runtime dependency search locations
+          # --------------------------------------------------------
+
+          $searchRoots = @(
+            $build,
+            "C:\lb\src",
+            "C:\lb\tools",
+            "C:\Program Files\LLVM\bin",
+            $env:VCToolsRedistDir,
+            $env:VCToolsInstallDir
+          ) | Where-Object {
+            -not [string]::IsNullOrWhiteSpace($_) -and
+            (Test-Path $_ -PathType Container)
+          } | Select-Object -Unique
+
+          $pathDirectories = @(
+            $env:PATH -split ';' |
+              Where-Object {
+                -not [string]::IsNullOrWhiteSpace($_)
+              } |
+              ForEach-Object {
+                $_.Trim('"')
+              } |
+              Where-Object {
+                Test-Path $_ -PathType Container
+              }
+          ) | Select-Object -Unique
+
+          $systemDirectories = @(
+            "$env:SystemRoot\System32",
+            "$env:SystemRoot\SysWOW64",
+            "$env:SystemRoot"
+          )
+
+          $dumpbin = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+
+          if (-not $dumpbin) {
+            throw "dumpbin.exe is unavailable."
+          }
+
+          function Get-ImportedDlls {
+            param([string]$FilePath)
+
+            $output = & dumpbin.exe /nologo /dependents $FilePath 2>&1
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "dumpbin failed: $FilePath"
+            }
+
+            return @(
+              $output | ForEach-Object {
+                $line = "$_".Trim()
+
+                if ($line -match '^(?<dll>[A-Za-z0-9_.+-]+\.dll)$') {
+                  $Matches.dll
+                }
+              } | Select-Object -Unique
+            )
+          }
+
+          function Find-DllInDirectories {
+            param(
+              [string]$Name,
+              [string[]]$Directories
+            )
+
+            foreach ($directory in $Directories) {
+              $candidate = Join-Path $directory $Name
+
+              if (Test-Path $candidate -PathType Leaf) {
+                return (Get-Item $candidate).FullName
+              }
+            }
+
+            return $null
+          }
+
+          function Find-DllRecursive {
+            param(
+              [string]$Name,
+              [string[]]$Roots
+            )
+
+            foreach ($root in $Roots) {
+              if (-not (Test-Path $root -PathType Container)) {
+                continue
+              }
+
+              $found = Get-ChildItem $root `
+                -Filter $Name `
+                -File `
+                -Recurse `
+                -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+
+              if ($found) {
+                return $found.FullName
+              }
+            }
+
+            return $null
+          }
+
+          # --------------------------------------------------------
+          # 8. Resolve all imported DLLs into bin
+          #
+          # This includes dependencies imported by Qt plugins.
+          # The Windows application directory is bin.
+          # --------------------------------------------------------
+
+          for ($pass = 1; $pass -le 8; $pass++) {
+            Write-Host "Dependency resolution pass $pass"
+
+            $changed = $false
+
+            $peFiles = @(
+              Get-ChildItem $stage -File -Recurse |
+                Where-Object {
+                  $_.Extension -match '(?i)^\.(exe|dll)$'
+                }
+            )
+
+            foreach ($pe in $peFiles) {
+              foreach ($dll in (Get-ImportedDlls $pe.FullName)) {
+                if ($dll -match '^(?i:api-ms-win-|ext-ms-win-)') {
+                  continue
+                }
+
+                $rootDll = Join-Path $bin $dll
+
+                if (Test-Path $rootDll -PathType Leaf) {
+                  continue
+                }
+
+                $localDll = Join-Path $pe.DirectoryName $dll
+
+                if (Test-Path $localDll -PathType Leaf) {
+                  $localHash = (Get-FileHash $localDll -Algorithm SHA256).Hash
+
+                  Copy-DllToBin `
+                    -Source $localDll `
+                    -Destination $rootDll
+
+                  if (Test-Path $localDll) {
+                    $rootHash = (Get-FileHash $rootDll -Algorithm SHA256).Hash
+
+                    if ($localHash -eq $rootHash) {
+                      Remove-Item $localDll -Force
+                    }
+                  }
+
+                  $changed = $true
+                  continue
+                }
+
+                if (Find-DllInDirectories $dll $systemDirectories) {
+                  continue
+                }
+
+                $source = Find-DllRecursive $dll $searchRoots
+
+                if (-not $source) {
+                  $source = Find-DllInDirectories $dll $pathDirectories
+                }
+
+                if (-not $source) {
+                  throw "Unable to locate runtime dependency: $dll (required by $($pe.FullName))"
+                }
+
+                Copy-DllToBin `
+                  -Source $source `
+                  -Destination $rootDll
+
+                Write-Host "Resolved dependency into bin: $dll"
+                $changed = $true
+              }
+            }
+
+            if (-not $changed) {
+              break
+            }
+          }
+
+          # --------------------------------------------------------
+          # 9. Remove identical DLL copies from non-plugin folders
+          # --------------------------------------------------------
+
+          $remainingNestedDlls = @(
+            Get-ChildItem $bin -Filter "*.dll" -File -Recurse |
+              Where-Object {
+                $_.DirectoryName -ne $bin
+              }
+          )
+
+          foreach ($dllFile in $remainingNestedDlls) {
+            $relativeDirectory = $dllFile.Directory.Name.ToLowerInvariant()
+            $isPluginDirectory = $pluginDirectoryNames -contains $relativeDirectory
+            $isQtPlugin = $isPluginDirectory -and
+              $dllFile.Name -match '(?i)^q.*\.dll$'
+
+            if ($isQtPlugin) {
+              continue
+            }
+
+            $rootDll = Join-Path $bin $dllFile.Name
+
+            if (Test-Path $rootDll -PathType Leaf) {
+              $sourceHash = (Get-FileHash $dllFile.FullName -Algorithm SHA256).Hash
+              $targetHash = (Get-FileHash $rootDll -Algorithm SHA256).Hash
+
+              if ($sourceHash -ne $targetHash) {
+                throw "Conflicting nested DLL remains: $($dllFile.FullName)"
+              }
+
+              Remove-Item $dllFile.FullName -Force
+            }
+          }
+
+          # --------------------------------------------------------
+          # 10. Final dependency audit
+          # --------------------------------------------------------
+
+          $missing = @()
+
+          $peFiles = @(
+            Get-ChildItem $stage -File -Recurse |
+              Where-Object {
+                $_.Extension -match '(?i)^\.(exe|dll)$'
+              }
+          )
+
+          foreach ($pe in $peFiles) {
+            foreach ($dll in (Get-ImportedDlls $pe.FullName)) {
+              if ($dll -match '^(?i:api-ms-win-|ext-ms-win-)') {
+                continue
+              }
+
+              $rootDll = Join-Path $bin $dll
+              $localDll = Join-Path $pe.DirectoryName $dll
+
+              if (Test-Path $rootDll -PathType Leaf) {
+                continue
+              }
+
+              if (Test-Path $localDll -PathType Leaf) {
+                continue
+              }
+
+              if (Find-DllInDirectories $dll $systemDirectories) {
+                continue
+              }
+
+              $missing += "$($pe.FullName) -> $dll"
+            }
+          }
+
+          if ($missing.Count -gt 0) {
+            Write-Host "Missing runtime dependencies:"
+
+            $missing | ForEach-Object {
+              Write-Host $_
+            }
+
+            throw "Runtime dependency audit failed."
+          }
+
+          # --------------------------------------------------------
+          # 11. Verify lb-win style directory layout
+          # --------------------------------------------------------
+
+          if (-not (Test-Path "$bin\ladybird.exe")) {
+            throw "Main browser executable missing."
+          }
+
+          if (-not (Test-Path "$bin\ladybird-driver.exe")) {
+            throw "Required ladybird-driver.exe missing."
+          }
+
+          if (-not (Test-Path "$stage\share")) {
+            throw "Runtime share directory missing."
+          }
+
+          if (Test-Path "$stage\include") {
+            throw "Development include directory remains."
+          }
+
+          if (Test-Path "$stage\libexec") {
+            throw "libexec directory should have been moved into bin."
+          }
+
+          $remainingCmake = @(
+            Get-ChildItem "$stage\share\Ladybird","$stage\share\Lagom" `
+              -Filter "*.cmake" -File -Recurse `
+              -ErrorAction SilentlyContinue
+          )
+
+          if ($remainingCmake.Count -gt 0) {
+            throw "CMake development metadata remains in runtime package."
+          }
+
+          $badFiles = @(
+            Get-ChildItem $stage -File -Recurse |
+              Where-Object {
+                $developmentExtensions -contains $_.Extension.ToLowerInvariant() -or
+                $developmentNames -contains $_.Name
+              }
+          )
+
+          if ($badFiles.Count -gt 0) {
+            $badFiles | ForEach-Object {
+              Write-Host "Unexpected development file: $($_.FullName)"
+            }
+
+            throw "Development files remain in runtime package."
+          }
+
+          $finalFiles = @(Get-ChildItem $stage -File -Recurse)
+          $finalDlls = @(Get-ChildItem $bin -Filter "*.dll" -File)
+          $finalPlugins = @(
+            Get-ChildItem $bin -Filter "*.dll" -File -Recurse |
+              Where-Object {
+                $_.DirectoryName -ne $bin
+              }
+          )
+
+          Write-Host "Final runtime file count: $($finalFiles.Count)"
+          Write-Host "DLLs in bin root: $($finalDlls.Count)"
+          Write-Host "Qt plugin DLLs in plugin folders: $($finalPlugins.Count)"
+          Write-Host "Runtime dependency audit passed."
+          Write-Host "lb-win style runtime packaging completed."
+
+                    # Remove empty runtime directories
+          foreach ($directory in @(
+              "$stage\lib",
+              "$stage\share\Ladybird"
+          )) {
+              if (Test-Path $directory -PathType Container) {
+                  $items = @(Get-ChildItem $directory -Force)
+
+                  if ($items.Count -eq 0) {
+                      Remove-Item $directory -Force
+                      Write-Host "Removed empty directory: $directory"
+                  }
+              }
+          }
+      # ==========================================================
+      # 11. Browser startup smoke test
+      # ==========================================================
+
+      - name: Browser startup smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $browser = "C:\lb\stage\bin\ladybird.exe"
+          $workingDirectory = "C:\lb\stage\bin"
+
+          $stdout = "C:\lb\tmp\ladybird-stdout.log"
+          $stderr = "C:\lb\tmp\ladybird-stderr.log"
+
+          if (-not (Test-Path $browser)) {
+            throw "Staged browser executable missing."
+          }
+
+          Remove-Item $stdout, $stderr `
+            -Force `
+            -ErrorAction SilentlyContinue
+
+          $env:LADYBIRD_ATTACH_CONSOLE = "1"
+
+          $process = Start-Process `
+            -FilePath $browser `
+            -WorkingDirectory $workingDirectory `
+            -PassThru `
+            -RedirectStandardOutput $stdout `
+            -RedirectStandardError $stderr
+
+          $rootPid = $process.Id
+
+          try {
+            Start-Sleep -Seconds 10
+            $process.Refresh()
+
+            $output = ""
+
+            if (Test-Path $stdout) {
+              $output += Get-Content $stdout -Raw
+            }
+
+            if (Test-Path $stderr) {
+              $output += Get-Content $stderr -Raw
+            }
+
+            if (
+              $output -match "Failed to connect to RequestServer|Failed to receive message_id"
+            ) {
+              Write-Host $output
+              throw "RequestServer/IPC startup failure."
+            }
+
+            if ($process.HasExited -and $process.ExitCode -ne 0) {
+              Write-Host $output
+              throw "Browser exited with code $($process.ExitCode)."
+            }
+
+            if ($process.HasExited) {
+              Write-Host $output
+              throw "Browser exited before the startup check completed."
+            }
+
+            Write-Host "Browser process remained alive for 10 seconds."
+          }
+          finally {
+            $processIds = [System.Collections.Generic.HashSet[int]]::new()
+            [void]$processIds.Add([int]$rootPid)
+
+            for ($pass = 1; $pass -le 10; $pass++) {
+              $changed = $false
+
+              $children = Get-CimInstance Win32_Process `
+                -ErrorAction SilentlyContinue
+
+              foreach ($child in $children) {
+                $parentId = [int]$child.ParentProcessId
+                $childId = [int]$child.ProcessId
+
+                if (
+                  $processIds.Contains($parentId) -and
+                  -not $processIds.Contains($childId)
+                ) {
+                  [void]$processIds.Add($childId)
+                  $changed = $true
+                }
+              }
+
+              if (-not $changed) {
+                break
+              }
+            }
+
+            foreach ($id in ($processIds | Sort-Object -Descending)) {
+              Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+      # ==========================================================
+      # 12. Create Portable ZIP
+      # ==========================================================
+
+      - name: Create Portable ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $stage = "C:\lb\stage"
+          $dist = "C:\lb\dist"
+          $zip = "$dist\Ladybird Windows Portable.zip"
+
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+          Remove-Item $zip -Force -ErrorAction SilentlyContinue
+
+          Compress-Archive `
+            -Path "$stage\*" `
+            -DestinationPath $zip `
+            -CompressionLevel Optimal
+
+          if (-not (Test-Path $zip)) {
+            throw "Portable ZIP creation failed."
+          }
+
+          if ((Get-Item $zip).Length -le 0) {
+            throw "Portable ZIP is empty."
+          }
+
+          Write-Host "Portable ZIP created."
+          Write-Host "Size: $((Get-Item $zip).Length) bytes"
+
+      # ==========================================================
+      # 13. Create 64-bit Inno Setup installer
+      # ==========================================================
+
+      - name: Create 64-bit Inno Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $stage = "C:\lb\stage"
+          $dist = "C:\lb\dist"
+          $iss = "C:\lb\Ladybird.iss"
+          $iscc = "C:\lb\tools\InnoSetup\ISCC.exe"
+
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler missing: $iscc"
+          }
+
+          if (-not (Test-Path "$stage\bin\ladybird.exe")) {
+            throw "ladybird.exe missing from installer source."
+          }
+
+          $script = @'
+          #define MyAppName "Ladybird"
+          #define MyAppVersion "1.0.0"
+
+          [Setup]
+          AppId={{B1E2AFA5-7D65-4E4C-9C3A-7B7B6B7E1001}
+          AppName={#MyAppName}
+          AppVersion={#MyAppVersion}
+          AppVerName=Ladybird
+          UninstallDisplayName=Ladybird
+          AppPublisher=LadybirdBrowser
+          DefaultDirName={autopf}\Ladybird
+          DefaultGroupName=Ladybird
+          OutputDir=C:\lb\dist
+          OutputBaseFilename=Ladybird Windows Setup
+          ArchitecturesAllowed=x64
+          ArchitecturesInstallIn64BitMode=x64
+          PrivilegesRequired=admin
+          Compression=lzma2
+          SolidCompression=yes
+          UninstallDisplayIcon={app}\bin\ladybird.exe
+          WizardStyle=modern
+
+          [Tasks]
+          Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
+
+          [Files]
+          Source: "C:\lb\stage\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+          [Icons]
+          Name: "{autoprograms}\Ladybird"; Filename: "{app}\bin\ladybird.exe"
+          Name: "{autodesktop}\Ladybird"; Filename: "{app}\bin\ladybird.exe"; Tasks: desktopicon
+
+          [Run]
+          Filename: "{app}\bin\ladybird.exe"; Description: "Launch Ladybird"; Flags: postinstall nowait skipifsilent
+          '@
+
+          [System.IO.File]::WriteAllText(
+            $iss,
+            $script,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          Push-Location C:\lb
+
+          try {
+            & $iscc $iss
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Inno Setup compilation failed."
+            }
+          }
+          finally {
+            Pop-Location
+          }
+
+          $setup = "$dist\Ladybird Windows Setup.exe"
+
+          if (-not (Test-Path $setup)) {
+            throw "Setup EXE was not created."
+          }
+
+          if ((Get-Item $setup).Length -le 0) {
+            throw "Setup EXE is empty."
+          }
+
+          Write-Host "Installer created."
+          Write-Host "Size: $((Get-Item $setup).Length) bytes"
+
+      # ==========================================================
+      # 14. Verify final packages
+      # ==========================================================
+
+      - name: Verify final packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $dist = "C:\lb\dist"
+
+          $setup = "$dist\Ladybird Windows Setup.exe"
+          $portable = "$dist\Ladybird Windows Portable.zip"
+
+          foreach ($file in @($setup, $portable)) {
+            if (-not (Test-Path $file)) {
+              throw "Package missing: $file"
+            }
+
+            if ((Get-Item $file).Length -le 0) {
+              throw "Package is empty: $file"
+            }
+
+            Write-Host "Verified: $file"
+            Write-Host "Size: $((Get-Item $file).Length) bytes"
+          }
+
+          $unexpectedFiles = @(
+            Get-ChildItem $dist -File |
+              Where-Object {
+                $_.Name -notin @(
+                  "Ladybird Windows Setup.exe",
+                  "Ladybird Windows Portable.zip"
+                )
+              }
+          )
+
+          if ($unexpectedFiles.Count -gt 0) {
+            $unexpectedFiles | ForEach-Object {
+              Write-Host "Unexpected output: $($_.FullName)"
+            }
+
+            throw "Unexpected files found in distribution directory."
+          }
+
+          Write-Host "Both final packages verified."
+
+      # ==========================================================
+      # 15. Compiler cache statistics
+      # ==========================================================
+
+      - name: Show compiler cache statistics
+        if: always()
+        shell: pwsh
+        run: |
+          $sccache = "C:\lb\tools\sccache\sccache.exe"
+
+          if (Test-Path $sccache) {
+            try {
+              & $sccache --show-stats
+            }
+            catch {
+              Write-Warning "sccache statistics unavailable."
+            }
+
+            try {
+              & $sccache --stop-server
+            }
+            catch {
+              Write-Warning "sccache server was not running."
+            }
+          }
+
+          exit 0
+
+      # ==========================================================
+      # 16. Prepare artifact upload
+      # ==========================================================
+
+      - name: Prepare GitHub artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $upload = "$env:GITHUB_WORKSPACE\dist"
+
+          if (Test-Path $upload) {
+            Remove-Item $upload -Recurse -Force
+          }
+
+          New-Item -ItemType Directory -Force -Path $upload | Out-Null
+
+          Copy-Item `
+            "C:\lb\dist\Ladybird Windows Setup.exe" `
+            $upload
+
+          Copy-Item `
+            "C:\lb\dist\Ladybird Windows Portable.zip" `
+            $upload
+
+          $files = @(Get-ChildItem $upload -File)
+
+          if ($files.Count -ne 2) {
+            throw "Artifact directory must contain exactly two package files."
+          }
+
+          Write-Host "Artifact upload directory prepared."
+
+          $files | ForEach-Object {
+            Write-Host $_.Name
+          }
+
+      # ==========================================================
+      # 17. Upload artifacts
+      # ==========================================================
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ladybird-Windows-x64-Performance-${{ inputs.optimization }}
+          path: |
+            dist/Ladybird Windows Setup.exe
+            dist/Ladybird Windows Portable.zip
+          if-no-files-found: error
+          retention-days: 14
+
+) {
+            throw "Unable to resolve the latest official vcpkg master commit."
+          }
+          $vcpkgBaseline = $Matches[1]
+
+          $manifestPath = "C:\\lb\\src\\vcpkg.json"
+          if (-not (Test-Path $manifestPath -PathType Leaf)) {
+            throw "Upstream vcpkg.json manifest is missing."
+          }
+
+          $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json -AsHashtable
+          if (-not $manifest.ContainsKey("dependencies") -or
+              -not $manifest.ContainsKey("builtin-baseline")) {
+            throw "Unexpected vcpkg manifest structure; refusing unsafe latest-version rewrite."
+          }
+
+          $manifest["builtin-baseline"] = $vcpkgBaseline
+          if ($manifest.ContainsKey("overrides")) {
+            $manifest.Remove("overrides")
+          }
+
+          $manifestJson = ConvertTo-Json -InputObject $manifest -Depth 100
+          [System.IO.File]::WriteAllText(
+            $manifestPath,
+            $manifestJson,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          $verifyManifest = Get-Content $manifestPath -Raw | ConvertFrom-Json -AsHashtable
+          if ($verifyManifest["builtin-baseline"] -ne $vcpkgBaseline -or
+              $verifyManifest.ContainsKey("overrides")) {
+            throw "Latest vcpkg baseline or override removal verification failed."
+          }
+
+          $vcpkgFiles = @(
+            "C:\lb\src\vcpkg.json",
+            "C:\lb\src\vcpkg-configuration.json"
+          )
+
+          $vcpkgHashInput = ""
+
+          foreach ($file in $vcpkgFiles) {
+            if (Test-Path $file) {
+              $vcpkgHashInput += (
+                Get-FileHash $file -Algorithm SHA512
+              ).Hash
+            }
+          }
+
+          if ([string]::IsNullOrEmpty($vcpkgHashInput)) {
+            throw "Unable to calculate vcpkg manifest hash."
+          }
+
+          $vcpkgHash = [System.Convert]::ToHexString(
+            [System.Security.Cryptography.SHA512]::HashData(
+              [System.Text.Encoding]::UTF8.GetBytes($vcpkgHashInput)
+            )
+          ).Substring(0, 20)
+
+          $cargoLocks = @(
+            Get-ChildItem C:\lb\src `
+              -Filter Cargo.lock `
+              -File `
+              -Recurse `
+              -ErrorAction SilentlyContinue
+          )
+
+          $cargoHashInput = ""
+
+          foreach ($lock in $cargoLocks) {
+            $cargoHashInput += (
+              Get-FileHash $lock.FullName -Algorithm SHA512
+            ).Hash
+          }
+
+          if ([string]::IsNullOrEmpty($cargoHashInput)) {
+            $cargoHashInput = $sha
+          }
+
+          $cargoHash = [System.Convert]::ToHexString(
+            [System.Security.Cryptography.SHA512]::HashData(
+              [System.Text.Encoding]::UTF8.GetBytes($cargoHashInput)
+            )
+          ).Substring(0, 20)
+
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+          "short=$short" >> $env:GITHUB_OUTPUT
+          "ref=$requestedRef" >> $env:GITHUB_OUTPUT
+          "source_mode=$sourceMode" >> $env:GITHUB_OUTPUT
+          "vcpkg_hash=$vcpkgHash" >> $env:GITHUB_OUTPUT
+          "cargo_hash=$cargoHash" >> $env:GITHUB_OUTPUT
+
+          Write-Host "Requested ref: $requestedRef"
+          Write-Host "Resolved ref: $ref"
+          Write-Host "Upstream SHA: $sha"
+          Write-Host "Source mode: $sourceMode"
+          Write-Host "vcpkg hash: $vcpkgHash"
+          Write-Host "Cargo hash: $cargoHash"
+
+      # ==========================================================
+      # 3. Build environment
+      # ==========================================================
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Setup latest stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Record Rust version
+        id: rust
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $rustVersion = (rustc --version).Trim()
+          $versionKey = $rustVersion -replace '[^A-Za-z0-9._-]', '-'
+
+          "rust_version=$versionKey" >> $env:GITHUB_OUTPUT
+
+          Write-Host $rustVersion
+          cargo --version
+
+      # ==========================================================
+      # 4. Install build tools
+      # ==========================================================
+
+      - name: Install latest official build tools
+        id: tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $toolsRoot = "C:\lb\tools"
+          $downloadRoot = "C:\lb\downloads"
+
+          $headers = @{
+            "User-Agent" = "Ladybird-Windows-Build"
+            "Accept" = "application/vnd.github+json"
+          }
+
+          $hashManifest = "C:\lb\downloads\SHA512-MANIFEST.txt"
+          Remove-Item $hashManifest -Force -ErrorAction SilentlyContinue
+
+          function Get-LatestRelease {
+            param([string]$Repository)
+
+            $uri = "https://api.github.com/repos/$Repository/releases/latest"
+
+            $release = Invoke-RestMethod -Uri $uri -Headers $headers
+
+            if ($release.draft -or $release.prerelease) {
+              throw "Release is not stable: $Repository"
+            }
+
+            return $release
+          }
+
+          function Get-ReleaseAsset {
+            param(
+              [object]$Release,
+              [string]$Pattern
+            )
+
+            $asset = $Release.assets |
+              Where-Object { $_.name -match $Pattern } |
+              Select-Object -First 1
+
+            if (-not $asset) {
+              throw "Release asset not found: $Pattern"
+            }
+
+            return $asset
+          }
+
+          function Download-Asset {
+            param(
+              [object]$Asset,
+              [string]$Destination
+            )
+
+            Write-Host "Downloading $($Asset.name)"
+
+            $downloaded = $false
+
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              try {
+                Remove-Item $Destination -Force -ErrorAction SilentlyContinue
+
+                Invoke-WebRequest `
+                  -Uri $Asset.browser_download_url `
+                  -OutFile $Destination `
+                  -Headers $headers
+
+                if (
+                  -not (Test-Path $Destination) -or
+                  (Get-Item $Destination).Length -le 0
+                ) {
+                  throw "Downloaded file is missing or empty."
+                }
+
+                $downloaded = $true
+                break
+              }
+              catch {
+                Write-Warning "Download attempt $attempt failed: $_"
+                Start-Sleep -Seconds (2 * $attempt)
+              }
+            }
+
+            if (-not $downloaded) {
+              throw "Download failed after 3 attempts: $($Asset.name)"
+            }
+
+            $sha512 = (
+              Get-FileHash $Destination -Algorithm SHA512
+            ).Hash
+
+            "$sha512  $($Asset.name)" |
+              Add-Content -Path $hashManifest
+
+            if ($Asset.digest) {
+              if ($Asset.digest -match '^sha256:(?<hash>[A-Fa-f0-9]{64})$') {
+                $actual = (
+                  Get-FileHash $Destination -Algorithm SHA256
+                ).Hash
+
+                if ($actual -ne $Matches.hash) {
+                  throw "Official SHA256 digest mismatch: $($Asset.name)"
+                }
+
+                Write-Host "Official SHA256 digest verified."
+              }
+              elseif ($Asset.digest -match '^sha512:(?<hash>[A-Fa-f0-9]{128})$') {
+                $actual = (
+                  Get-FileHash $Destination -Algorithm SHA512
+                ).Hash
+
+                if ($actual -ne $Matches.hash) {
+                  throw "Official SHA512 digest mismatch: $($Asset.name)"
+                }
+
+                Write-Host "Official SHA512 digest verified."
+              }
+              else {
+                throw "Unsupported official digest format: $($Asset.digest)"
+              }
+            }
+            else {
+              Write-Warning "No official GitHub digest published for $($Asset.name). Local SHA512 recorded."
+            }
+
+            Write-Host "Local SHA512: $sha512"
+
+            return $Destination
+          }
+
+          function Install-Msi {
+            param([string]$Path)
+
+            $process = Start-Process `
+              -FilePath "msiexec.exe" `
+              -ArgumentList @(
+                "/i",
+                "`"$Path`"",
+                "/qn",
+                "/norestart"
+              ) `
+              -Wait `
+              -PassThru
+
+            if ($process.ExitCode -notin @(0, 3010)) {
+              throw "MSI installation failed: $Path"
+            }
+          }
+
+          # Select the newest stable official LLVM release that actually publishes
+          # a Windows x64 MSI. The website may announce a version before its MSI exists.
+          $llvmReleases = Invoke-RestMethod `
+            -Uri "https://api.github.com/repos/llvm/llvm-project/releases?per_page=100" `
+            -Headers $headers
+
+          $llvmCandidates = @(
+            $llvmReleases |
+              Where-Object { -not $_.draft -and -not $_.prerelease } |
+              ForEach-Object {
+                $release = $_
+                $asset = $release.assets |
+                  Where-Object { $_.name -match "^LLVM-(?<version>\d+(?:\.\d+){2,3})-win64\.msi$" } |
+                  Select-Object -First 1
+
+                if ($asset -and $asset.digest -match "^sha256:[A-Fa-f0-9]{64}$") {
+                  [pscustomobject]@{
+                    Release = $release
+                    Asset = $asset
+                    Version = [version]([regex]::Match($asset.name, "\d+(?:\.\d+){2,3}").Value)
+                  }
+                }
+              }
+          )
+
+          $llvmCandidate = $llvmCandidates |
+            Sort-Object Version -Descending |
+            Select-Object -First 1
+
+          if (-not $llvmCandidate) {
+            throw "No stable official LLVM release with a Windows x64 MSI and SHA256 digest was found."
+          }
+
+          $llvmVersion = $llvmCandidate.Version.ToString()
+          $llvmRelease = $llvmCandidate.Release
+          $llvmAsset = $llvmCandidate.Asset
+          Write-Host "Latest official LLVM Windows x64 release: $llvmVersion"
+
+          $llvmMsi = Download-Asset `
+            $llvmAsset `
+            "$downloadRoot\llvm-$llvmVersion-win64.msi"
+
+          Install-Msi $llvmMsi
+
+          $llvmBin = "C:\Program Files\LLVM\bin"
+
+          if (-not (Test-Path "$llvmBin\clang-cl.exe")) {
+            throw "LLVM clang-cl.exe missing."
+          }
+
+
+          # CMake
+
+          $cmakeRelease = Get-LatestRelease "Kitware/CMake"
+
+          $cmakeAsset = Get-ReleaseAsset `
+            $cmakeRelease `
+            '^cmake-.*-windows-x86_64\.msi$'
+
+          $cmakeMsi = Download-Asset `
+            $cmakeAsset `
+            "$downloadRoot\cmake.msi"
+
+          Install-Msi $cmakeMsi
+
+          $cmakeBin = "C:\Program Files\CMake\bin"
+
+          if (-not (Test-Path "$cmakeBin\cmake.exe")) {
+            throw "CMake missing."
+          }
+
+          # Ninja
+
+          $ninjaRelease = Get-LatestRelease "ninja-build/ninja"
+
+          $ninjaAsset = Get-ReleaseAsset `
+            $ninjaRelease `
+            '^ninja-win\.zip$'
+
+          $ninjaZip = Download-Asset `
+            $ninjaAsset `
+            "$downloadRoot\ninja.zip"
+
+          $ninjaDir = "$toolsRoot\ninja"
+
+          New-Item -ItemType Directory -Force -Path $ninjaDir | Out-Null
+          Expand-Archive $ninjaZip $ninjaDir -Force
+
+          if (-not (Test-Path "$ninjaDir\ninja.exe")) {
+            throw "Ninja executable missing."
+          }
+
+          # NASM
+
+          $nasmIndex = Invoke-WebRequest `
+            -Uri "https://www.nasm.us/pub/nasm/releasebuilds/"
+
+          $nasmVersions = [regex]::Matches(
+            $nasmIndex.Content,
+            'href="(?<version>\d+(?:\.\d+){1,2})/"'
+          ) | ForEach-Object {
+            $_.Groups["version"].Value
+          } | Sort-Object {
+            [version]$_
+          } -Descending
+
+          if (-not $nasmVersions) {
+            throw "Unable to determine NASM version."
+          }
+
+          $nasmVersion = $nasmVersions[0]
+
+          $nasmUrl = "https://www.nasm.us/pub/nasm/releasebuilds/$nasmVersion/win64/nasm-$nasmVersion-win64.zip"
+          $nasmZip = "$downloadRoot\nasm.zip"
+
+          Invoke-WebRequest -Uri $nasmUrl -OutFile $nasmZip
+
+          if (
+            -not (Test-Path $nasmZip) -or
+            (Get-Item $nasmZip).Length -le 0
+          ) {
+            throw "NASM download failed."
+          }
+
+          $nasmHash = (
+            Get-FileHash $nasmZip -Algorithm SHA512
+          ).Hash
+
+          "$nasmHash  nasm-$nasmVersion-win64.zip" |
+            Add-Content -Path $hashManifest
+
+          $nasmDir = "$toolsRoot\nasm"
+          New-Item -ItemType Directory -Force -Path $nasmDir | Out-Null
+          Expand-Archive $nasmZip $nasmDir -Force
+
+          $nasmExe = Get-ChildItem $nasmDir `
+            -Filter nasm.exe `
+            -Recurse |
+            Select-Object -First 1
+
+          if (-not $nasmExe) {
+            throw "NASM executable missing."
+          }
+
+          $nasmBin = $nasmExe.Directory.FullName
+
+          # pkgconf
+
+          $pkgRelease = Get-LatestRelease "pkgconf/pkgconf"
+
+          $pkgAsset = Get-ReleaseAsset `
+            $pkgRelease `
+            '^pkgconf-x64-.*\.msi$'
+
+          $pkgMsi = Download-Asset `
+            $pkgAsset `
+            "$downloadRoot\pkgconf.msi"
+
+          Install-Msi $pkgMsi
+
+          $pkgExe = Get-Command pkgconf.exe -ErrorAction SilentlyContinue
+
+          if ($pkgExe) {
+            $pkgExePath = $pkgExe.Source
+          }
+          else {
+            $pkgExeFile = Get-ChildItem "C:\Program Files" `
+              -Filter pkgconf.exe `
+              -Recurse `
+              -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+
+            if (-not $pkgExeFile) {
+              throw "pkgconf.exe missing."
+            }
+
+            $pkgExePath = $pkgExeFile.FullName
+          }
+
+          $pkgBin = Split-Path $pkgExePath -Parent
+
+          if (-not (Test-Path "$pkgBin\pkg-config.exe")) {
+            Copy-Item $pkgExePath "$pkgBin\pkg-config.exe" -Force
+          }
+
+          # Inno Setup
+
+          $innoRelease = Get-LatestRelease "jrsoftware/issrc"
+
+          $innoAsset = Get-ReleaseAsset `
+            $innoRelease `
+            '^innosetup-[0-9.]+-x64\.exe$'
+
+          $innoExe = Download-Asset `
+            $innoAsset `
+            "$downloadRoot\innosetup.exe"
+
+          $innoDir = "$toolsRoot\InnoSetup"
+
+          $innoArgs = @(
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/SP-",
+            "/DIR=`"$innoDir`""
+          )
+
+          $innoProcess = Start-Process `
+            -FilePath $innoExe `
+            -ArgumentList $innoArgs `
+            -Wait `
+            -PassThru
+
+          if ($innoProcess.ExitCode -ne 0) {
+            throw "Inno Setup installation failed."
+          }
+
+          if (-not (Test-Path "$innoDir\ISCC.exe")) {
+            throw "ISCC.exe missing."
+          }
+
+          # sccache
+
+          $sccacheRelease = Get-LatestRelease "mozilla/sccache"
+
+          $sccacheAsset = Get-ReleaseAsset `
+            $sccacheRelease `
+            '^sccache-v.*-x86_64-pc-windows-msvc\.zip$'
+
+          $sccacheZip = Download-Asset `
+            $sccacheAsset `
+            "$downloadRoot\sccache.zip"
+
+          $sccacheDir = "$toolsRoot\sccache"
+
+          New-Item -ItemType Directory -Force -Path $sccacheDir | Out-Null
+          Expand-Archive $sccacheZip $sccacheDir -Force
+
+          $sccacheExe = Get-ChildItem $sccacheDir `
+            -Filter sccache.exe `
+            -Recurse |
+            Select-Object -First 1
+
+          if (-not $sccacheExe) {
+            throw "sccache.exe missing."
+          }
+
+          Copy-Item $sccacheExe.FullName "$sccacheDir\sccache.exe" -Force
+          $sccacheBin = $sccacheDir
+
+          # PATH
+
+          $paths = @(
+            $llvmBin,
+            $cmakeBin,
+            $ninjaDir,
+            $nasmBin,
+            $pkgBin,
+            $innoDir,
+            $sccacheBin
+          )
+
+          foreach ($path in $paths) {
+            $path >> $env:GITHUB_PATH
+            $env:PATH = "$path;$env:PATH"
+          }
+
+          # Versions
+
+          $cmakeVersion = $cmakeRelease.tag_name -replace '^v', ''
+          $ninjaVersion = (& ninja --version).Trim()
+          $pkgVersion = (& pkgconf --version).Trim()
+          $sccacheVersion = (& sccache --version).Trim()
+
+          "llvm_version=$llvmVersion" >> $env:GITHUB_OUTPUT
+          "cmake_version=$cmakeVersion" >> $env:GITHUB_OUTPUT
+          "ninja_version=$ninjaVersion" >> $env:GITHUB_OUTPUT
+          "nasm_version=$nasmVersion" >> $env:GITHUB_OUTPUT
+          "pkgconf_version=$pkgVersion" >> $env:GITHUB_OUTPUT
+          "inno_version=$($innoRelease.tag_name)" >> $env:GITHUB_OUTPUT
+          "sccache_version=$sccacheVersion" >> $env:GITHUB_OUTPUT
+
+          Write-Host "LLVM: $llvmVersion"
+          Write-Host "CMake: $cmakeVersion"
+          Write-Host "Ninja: $ninjaVersion"
+          Write-Host "NASM: $nasmVersion"
+          Write-Host "pkgconf: $pkgVersion"
+          Write-Host "Inno Setup: $($innoRelease.tag_name)"
+          Write-Host "sccache: $sccacheVersion"
+
+          clang-cl --version
+          cmake --version
+          ninja --version
+          nasm -v
+          pkg-config --version
+          sccache --version
+
+      # ==========================================================
+      # 5. Verify tools
+      # ==========================================================
+
+      - name: Verify Windows build tools and short paths
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          foreach ($command in @(
+            "ninja.exe",
+            "clang-cl.exe",
+            "cmake.exe",
+            "rc.exe",
+            "sccache.exe",
+            "nasm.exe",
+            "pkgconf.exe"
+          )) {
+            if (-not (Get-Command $command -ErrorAction SilentlyContinue)) {
+              throw "Required command missing: $command"
+            }
+          }
+
+          if (-not (Test-Path "C:\lb\tools\sccache\sccache.exe")) {
+            throw "sccache executable missing."
+          }
+
+          if ($env:TMP -ne "C:\lb\tmp") {
+            throw "TMP is not using the short path."
+          }
+
+          if ($env:TEMP -ne "C:\lb\tmp") {
+            throw "TEMP is not using the short path."
+          }
+
+          Write-Host "All build tools found."
+          Write-Host "Short paths verified."
+
+
+      # ==========================================================
+      # 6. Restore caches
+      # ==========================================================
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: C:\lb\cache\vcpkg
+          key: ladybird-vcpkg-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-${{ steps.upstream.outputs.vcpkg_hash }}
+          restore-keys: |
+            ladybird-vcpkg-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-
+            ladybird-vcpkg-${{ runner.os }}-x64-v3-
+
+      - name: Restore Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: C:\lb\cache\cargo
+          key: ladybird-cargo-${{ runner.os }}-${{ steps.rust.outputs.rust_version }}-${{ steps.upstream.outputs.cargo_hash }}
+          restore-keys: |
+            ladybird-cargo-${{ runner.os }}-${{ steps.rust.outputs.rust_version }}-
+
+      - name: Restore sccache cache
+        uses: actions/cache@v4
+        with:
+          path: C:\lb\cache\sccache
+          key: ladybird-sccache-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}-${{ steps.upstream.outputs.short }}
+          restore-keys: |
+            ladybird-sccache-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}-
+            ladybird-sccache-${{ runner.os }}-x64-v3-
+
+      # ==========================================================
+      # 6.5. Connect vcpkg binary cache
+      # ==========================================================
+
+      - name: Configure vcpkg binary cache
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $cache = "C:\lb\cache\vcpkg"
+
+          New-Item -ItemType Directory -Force -Path $cache | Out-Null
+
+          # Ladybird adds its own binary cache source.
+          # This adds the GitHub Actions persistent cache as an additional source.
+          "VCPKG_BINARY_SOURCES=files,C:/lb/cache/vcpkg,readwrite" >> $env:GITHUB_ENV
+
+          Write-Host "vcpkg binary cache configured."
+          Write-Host "Cache directory: $cache"
+
+      # ==========================================================
+      # 7. Configure sccache
+      # ==========================================================
+
+      - name: Configure sccache for C C++ and Rust
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $sccache = "C:\lb\tools\sccache\sccache.exe"
+
+          if (-not (Test-Path $sccache)) {
+            throw "sccache executable missing."
+          }
+
+          "RUSTC_WRAPPER=$sccache" >> $env:GITHUB_ENV
+          "SCCACHE_DIR=C:\lb\cache\sccache" >> $env:GITHUB_ENV
+          "SCCACHE_CACHE_SIZE=4G" >> $env:GITHUB_ENV
+          "CCACHE_DISABLE=1" >> $env:GITHUB_ENV
+
+          & $sccache --start-server
+          if ($LASTEXITCODE -ne 0) {
+            throw "Unable to start sccache server."
+          }
+
+          & $sccache --zero-stats
+          if ($LASTEXITCODE -ne 0) {
+            throw "Unable to reset sccache statistics."
+          }
+
+          Write-Host "sccache server started."
+
+
+      # ==========================================================
+      # 8. Patch upstream build configuration
+      # ==========================================================
+
+      - name: Apply Windows fixes and performance configuration
+        shell: pwsh
+        working-directory: C:\lb\src
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # --------------------------------------------------------
+          # FontSkia.cpp patch
+          # --------------------------------------------------------
+
+          $fontPath = "Services/Compositor/FontSkia.cpp"
+
+          if (-not (Test-Path $fontPath)) {
+            throw "FontSkia.cpp missing."
+          }
+
+          $fontContent = Get-Content $fontPath -Raw
+
+          $fontPattern = '(?m)^([ \t]*)static bool s_use_test_font_rendering\s*\{\s*false\s*\};[ \t]*$'
+
+          $fontMatches = [regex]::Matches($fontContent, $fontPattern)
+
+          if ($fontMatches.Count -eq 1) {
+            $fontContent = [regex]::Replace(
+              $fontContent,
+              $fontPattern,
+              '${1}[[maybe_unused]] static bool s_use_test_font_rendering { false };'
+            )
+          }
+          elseif ($fontMatches.Count -gt 1) {
+            throw "Multiple s_use_test_font_rendering declarations found."
+          }
+          elseif (
+            $fontContent -notmatch '(?m)^\s*\[\[maybe_unused\]\]\s+static bool s_use_test_font_rendering'
+          ) {
+            throw "Unable to locate expected FontSkia.cpp declaration."
+          }
+
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) $fontPath),
+            $fontContent,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          # --------------------------------------------------------
+          # Use one consistent x86-64-v3 target for Ladybird and vcpkg dependencies.
+          # This intentionally requires CPUs supporting the x86-64-v3 feature level.
+          # --------------------------------------------------------
+
+          $cpuPath = "Meta/CMake/compile_options.cmake"
+          $tripletPath = "Meta/CMake/vcpkg/release-triplets/x64-windows.cmake"
+
+          foreach ($path in @($cpuPath, $tripletPath)) {
+            if (-not (Test-Path $path)) {
+              throw "Required upstream x64 build configuration missing: $path"
+            }
+          }
+
+          $cpuContent = Get-Content $cpuPath -Raw
+          $tripletContent = Get-Content $tripletPath -Raw
+
+          if ($cpuContent -notmatch '-march=x86-64-v2' -or
+              $cpuContent -notmatch '-Ctarget-cpu=x86-64-v2') {
+            throw "Expected upstream x86-64-v2 baseline settings were not found."
+          }
+
+          # Upstream defaults to x86-64-v2; raise both native code generators to x86-64-v3.
+          # C++/C uses Clang's -march and Rust uses rustc's matching target-cpu.
+          $cpuContent = $cpuContent.Replace('-march=x86-64-v2', '-march=x86-64-v3')
+          $cpuContent = $cpuContent.Replace('-Ctarget-cpu=x86-64-v2', '-Ctarget-cpu=x86-64-v3')
+          [System.IO.File]::WriteAllText(
+            $cpuPath,
+            $cpuContent,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          if ($cpuContent -match '-march=x86-64-v2| -Ctarget-cpu=x86-64-v2|mpclmul' -or
+              $tripletContent -match 'x86-64-v2|mpclmul') {
+            throw "Unexpected lower baseline or unsupported PCLMUL flag remains."
+          }
+
+          if ($cpuContent -notmatch '-march=x86-64-v3' -or
+              $cpuContent -notmatch '-Ctarget-cpu=x86-64-v3') {
+            throw "x86-64-v3 CPU target patch did not apply to both C++ and Rust."
+          }
+
+          # vcpkg builds third-party C/C++ dependencies separately from Ladybird.
+          # Apply the same ISA baseline inside the triplet, not just the main build.
+          # vcpkg invokes clang-cl through its MSVC-compatible driver interface.
+          # Route Clang-only ISA flags through /clang: to avoid cl.exe option parsing.
+          if ($tripletContent -notmatch 'VCPKG_C_FLAGS.*?/clang:-march=x86-64-v3') {
+            $tripletContent = $tripletContent.TrimEnd() + @'
+
+          string(APPEND VCPKG_C_FLAGS " /clang:-march=x86-64-v3")
+          string(APPEND VCPKG_CXX_FLAGS " /clang:-march=x86-64-v3")
+          '@ + "`r`n"
+          }
+
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) $tripletPath),
+            $tripletContent,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          $verifyTriplet = Get-Content $tripletPath -Raw
+          if ($verifyTriplet -notmatch 'VCPKG_C_FLAGS.*?/clang:-march=x86-64-v3' -or
+              $verifyTriplet -notmatch 'VCPKG_CXX_FLAGS.*?/clang:-march=x86-64-v3') {
+            throw "vcpkg C/C++ flags are not correctly configured for clang-cl x86-64-v3."
+          }
+
+          Write-Host "x86-64-v3 verified for Ladybird C++/Rust and vcpkg C/C++ dependencies."
+
+          # --------------------------------------------------------
+          # Windows CMake preset patch
+          # --------------------------------------------------------
+
+          $presetPath = "Meta/CMake/presets/CMakeWindowsPresets.json"
+
+          if (-not (Test-Path $presetPath)) {
+            throw "CMakeWindowsPresets.json missing."
+          }
+
+          $presets = Get-Content $presetPath -Raw |
+            ConvertFrom-Json -AsHashtable
+
+          $windowsBase = $presets.configurePresets |
+            Where-Object { $_.name -eq "windows_base" } |
+            Select-Object -First 1
+
+          if (-not $windowsBase) {
+            throw "windows_base configure preset missing."
+          }
+
+          if (-not $windowsBase.cacheVariables) {
+            $windowsBase.cacheVariables = @{}
+          }
+
+          $windowsBase.cacheVariables["LADYBIRD_BASELINE_CPU_TARGET"] = "ON"
+          $windowsBase.cacheVariables["CMAKE_C_COMPILER_LAUNCHER"] = "C:/lb/tools/sccache/sccache.exe"
+          $windowsBase.cacheVariables["CMAKE_CXX_COMPILER_LAUNCHER"] = "C:/lb/tools/sccache/sccache.exe"
+          $windowsBase.cacheVariables["CMAKE_INSTALL_PREFIX"] = "C:/lb/stage"
+
+          $optimization = "${{ inputs.optimization }}"
+          if ($optimization -notin @("baseline", "thinlto")) {
+            throw "Unsupported optimization mode: $optimization"
+          }
+
+          if ($optimization -eq "thinlto") {
+            foreach ($key in @(
+              "CMAKE_C_FLAGS",
+              "CMAKE_CXX_FLAGS",
+              "CMAKE_EXE_LINKER_FLAGS",
+              "CMAKE_SHARED_LINKER_FLAGS"
+            )) {
+              $current = [string]$windowsBase.cacheVariables[$key]
+              if ($current -notmatch '(?i)-flto=thin') {
+                $windowsBase.cacheVariables[$key] = ($current + " /clang:-flto=thin").Trim()
+              }
+            }
+            Write-Host "ThinLTO enabled for C/C++ compilation and linking."
+          }
+          else {
+            Write-Host "x86-64-v3 Release target selected."
+          }
+
+          $json = ConvertTo-Json -InputObject $presets -Depth 100
+
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) $presetPath),
+            $json,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          # --------------------------------------------------------
+          # Verify preset JSON
+          # --------------------------------------------------------
+
+          $verify = Get-Content $presetPath -Raw |
+            ConvertFrom-Json -AsHashtable
+
+          $verifyWindows = $verify.configurePresets |
+            Where-Object { $_.name -eq "windows_base" } |
+            Select-Object -First 1
+
+          if ($verifyWindows.cacheVariables["LADYBIRD_BASELINE_CPU_TARGET"] -ne "ON") {
+            throw "Ladybird baseline CPU target option is not ON."
+          }
+
+          if ($verifyWindows.cacheVariables["CMAKE_C_COMPILER_LAUNCHER"] -ne "C:/lb/tools/sccache/sccache.exe") {
+            throw "C compiler launcher configuration failed."
+          }
+
+          if ($verifyWindows.cacheVariables["CMAKE_CXX_COMPILER_LAUNCHER"] -ne "C:/lb/tools/sccache/sccache.exe") {
+            throw "C++ compiler launcher configuration failed."
+          }
+
+          if ($verifyWindows.cacheVariables["CMAKE_INSTALL_PREFIX"] -ne "C:/lb/stage") {
+            throw "Install prefix configuration failed."
+          }
+
+          Write-Host "Windows preset patched successfully."
+          Write-Host "Main Ladybird CPU target: x86-64-v3."
+          Write-Host "vcpkg dependency CPU target: x86-64-v3."
+
+      # ==========================================================
+      # 9. Build and install
+      # ==========================================================
+
+      - name: Free disk space before Ladybird build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+
+          function Get-FreeSpaceGB {
+            $drive = Get-PSDrive C
+            return [math]::Round($drive.Free / 1GB, 2)
+          }
+
+          $before = Get-FreeSpaceGB
+          Write-Host "Free space before cleanup: $before GB"
+
+          $cleanupPaths = @(
+            "C:\Program Files\Android",
+            "C:\Program Files\Docker",
+            "C:\Program Files\MySQL",
+            "C:\Program Files\MongoDB",
+            "C:\Program Files\R",
+            "C:\Program Files\Microsoft SQL Server",
+            "C:\hostedtoolcache\windows\go",
+            "C:\hostedtoolcache\windows\Ruby",
+            "C:\hostedtoolcache\windows\Java_Temurin-Hotspot_jdk",
+            "C:\hostedtoolcache\windows\stack",
+            "C:\ghcup",
+            "C:\mingw64"
+          )
+
+          foreach ($path in $cleanupPaths) {
+            if (Test-Path $path) {
+              Write-Host "Removing unused software: $path"
+              Remove-Item $path -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          $tempPaths = @(
+            "C:\Users\runneradmin\AppData\Local\Temp",
+            "C:\Windows\Temp"
+          )
+
+          foreach ($path in $tempPaths) {
+            if (Test-Path $path) {
+              Get-ChildItem $path -Force -ErrorAction SilentlyContinue |
+                Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          $after = Get-FreeSpaceGB
+          Write-Host "Free space after cleanup: $after GB"
+          Write-Host "Disk space recovered: $([math]::Round($after - $before, 2)) GB"
+
+          if ($after -lt 15) {
+            Write-Warning "Less than 15 GB free before compilation."
+          }
+
+
+      - name: Build and install Ladybird
+        shell: pwsh
+        working-directory: C:\lb\src
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $jobs = 2
+
+          Write-Host "Upstream commit: ${{ steps.upstream.outputs.sha }}"
+          Write-Host "Build jobs: $jobs"
+
+          clang-cl --version
+          cmake --version
+          ninja --version
+          rustc --version
+          sccache --version
+
+          python Meta/ladybird.py install --jobs "$jobs"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Official Ladybird build/install failed."
+          }
+
+          Write-Host "Ladybird build command completed."
+
+          $buildDir = "C:\lb\src\Build\release"
+          $cacheFile = "$buildDir\CMakeCache.txt"
+          $ninjaFile = "$buildDir\build.ninja"
+
+          if (-not (Test-Path $cacheFile)) {
+            throw "CMakeCache.txt missing."
+          }
+
+          if (-not (Test-Path $ninjaFile)) {
+            throw "build.ninja missing."
+          }
+
+          # Parse CMakeCache by variable name.
+          # Do not require a specific cache type such as STRING.
+
+          $cacheValues = @{}
+
+          foreach ($line in Get-Content $cacheFile) {
+            if ($line -match '^([^:#=]+):[^=]*=(.*)$') {
+              $cacheValues[$Matches[1]] = $Matches[2].Trim()
+            }
+          }
+
+          if ($cacheValues["LADYBIRD_BASELINE_CPU_TARGET"] -ne "ON") {
+            throw "LADYBIRD_BASELINE_CPU_TARGET is not ON."
+          }
+
+          function Normalize-CMakePath {
+            param([string]$Value)
+
+            if ($null -eq $Value) {
+              return ""
+            }
+
+            return $Value.Trim().Trim('"').Replace('\', '/').TrimEnd('/').ToLowerInvariant()
+          }
+
+          $expectedSccache = "c:/lb/tools/sccache/sccache.exe"
+
+          $actualC = Normalize-CMakePath $cacheValues["CMAKE_C_COMPILER_LAUNCHER"]
+          $actualCxx = Normalize-CMakePath $cacheValues["CMAKE_CXX_COMPILER_LAUNCHER"]
+
+          if ($actualC -ne $expectedSccache) {
+            throw "C compiler launcher mismatch. Actual: $actualC"
+          }
+
+          if ($actualCxx -ne $expectedSccache) {
+            throw "C++ compiler launcher mismatch. Actual: $actualCxx"
+          }
+
+          $actualInstall = Normalize-CMakePath $cacheValues["CMAKE_INSTALL_PREFIX"]
+
+          if ($actualInstall -ne "c:/lb/stage") {
+            throw "CMake install prefix mismatch. Actual: $actualInstall"
+          }
+
+          $ninjaContent = Get-Content $ninjaFile -Raw
+
+          if ($ninjaContent -notmatch '(?i)sccache\.exe') {
+            throw "Ninja rules do not contain sccache."
+          }
+
+          if ($ninjaContent -match 'x86-64-v2|mpclmul' -or $ninjaContent -notmatch 'x86-64-v3') {
+            throw "Ninja rules are missing x86-64-v3 or contain an unexpected PCLMUL flag."
+          }
+
+          $optimization = "${{ inputs.optimization }}"
+          if ($optimization -eq "thinlto") {
+            if ($cacheValues["CMAKE_CXX_FLAGS"] -notmatch '(?i)-flto=thin' -or
+                $cacheValues["CMAKE_EXE_LINKER_FLAGS"] -notmatch '(?i)-flto=thin' -or
+                $ninjaContent -notmatch '(?i)flto=thin') {
+              throw "ThinLTO flags missing from CMakeCache or Ninja rules."
+            }
+          }
+          elseif ($cacheValues["CMAKE_CXX_FLAGS"] -match '(?i)-flto=thin' -or
+                  $cacheValues["CMAKE_EXE_LINKER_FLAGS"] -match '(?i)-flto=thin') {
+            throw "Baseline build unexpectedly contains ThinLTO flags."
+          }
+
+          if ($ninjaContent -match '-march=native|x86-64-v2|mpclmul') {
+            throw "Host-specific, lower-baseline, or unsupported CPU flags found in Ninja rules."
+          }
+
+          if ($ninjaContent -notmatch '-march=x86-64-v3' -or
+              $ninjaContent -notmatch 'target-cpu=x86-64-v3') {
+            throw "x86-64-v3 compile targets for C++ and Rust are missing from generated build rules."
+          }
+
+          Write-Host "x86-64-v3 C++ and Rust compile targets verified."
+          Write-Host "CMake cache verification passed."
+          Write-Host "C/C++ sccache launchers verified."
+          Write-Host "x86-64-v3 CPU target verified."
+
+          # --------------------------------------------------------
+          # Prepare runtime stage.
+          # Prefer CMake install output.
+          # If upstream's install target did not populate the prefix,
+          # copy the actual deployed runtime directory.
+          # --------------------------------------------------------
+
+          $browser = "C:\lb\stage\bin\ladybird.exe"
+
+          if (-not (Test-Path $browser)) {
+            $buildBin = "$buildDir\bin"
+
+            if (-not (Test-Path "$buildBin\ladybird.exe")) {
+              throw "ladybird.exe missing from both install prefix and build output."
+            }
+
+            New-Item -ItemType Directory -Force -Path "C:\lb\stage\bin" | Out-Null
+
+            Copy-Item "$buildBin\*" "C:\lb\stage\bin" -Recurse -Force
+
+            Write-Host "Runtime copied from actual build output."
+          }
+
+          if (-not (Test-Path $browser)) {
+            throw "Unable to prepare staged ladybird.exe."
+          }
+
+          Write-Host "Staged browser: $browser"
+
+
+      # ==========================================================
+      # 10. Prepare lb-win style runtime package
+      # ==========================================================
+
+      - name: Prepare Ladybird runtime package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $stage = "C:\lb\stage"
+          $build = "C:\lb\src\Build"
+          $bin = "$stage\bin"
+          $browser = "$bin\ladybird.exe"
+
+          if (-not (Test-Path $browser)) {
+            throw "ladybird.exe missing from runtime stage."
+          }
+
+          New-Item -ItemType Directory -Force -Path $bin | Out-Null
+
+          # --------------------------------------------------------
+          # 1. Verify CMake install manifest
+          # --------------------------------------------------------
+
+          $manifests = @(
+            Get-ChildItem $build -Filter install_manifest.txt -File -Recurse `
+              -ErrorAction SilentlyContinue
+          )
+
+          $manifest = $null
+
+          foreach ($candidate in $manifests) {
+            $content = Get-Content $candidate.FullName -Raw
+
+            if ($content -match '(?i)C:\\lb\\stage|C:/lb/stage') {
+              $manifest = $candidate
+              break
+            }
+          }
+
+          if (-not $manifest) {
+            throw "CMake install manifest for C:\lb\stage was not found."
+          }
+
+          $stageRoot = [System.IO.Path]::GetFullPath($stage).TrimEnd('\') + '\'
+
+          $manifestFiles = @(
+            Get-Content $manifest.FullName |
+              Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+          )
+
+          foreach ($entry in $manifestFiles) {
+            $full = [System.IO.Path]::GetFullPath($entry.Trim())
+
+            if (-not $full.StartsWith(
+              $stageRoot,
+              [System.StringComparison]::OrdinalIgnoreCase
+            )) {
+              throw "Install manifest contains an external path: $full"
+            }
+
+            if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+              throw "Installed file missing: $full"
+            }
+          }
+
+          Write-Host "Install manifest verified: $($manifestFiles.Count) files."
+
+          # --------------------------------------------------------
+          # 2. Remove development-only files
+          # --------------------------------------------------------
+
+          if (Test-Path "$stage\include") {
+            Remove-Item "$stage\include" -Recurse -Force
+            Write-Host "Removed development include directory."
+          }
+
+          foreach ($directoryName in @("Ladybird", "Lagom")) {
+            $directory = Join-Path "$stage\share" $directoryName
+
+            if (Test-Path $directory) {
+              Get-ChildItem $directory -Filter "*.cmake" -File -Recurse |
+                Remove-Item -Force
+            }
+          }
+
+          $developmentExtensions = @(
+            ".c", ".cc", ".cpp", ".cxx",
+            ".h", ".hh", ".hpp", ".hxx",
+            ".rs", ".obj", ".lib", ".exp",
+            ".ilk", ".idb", ".pch", ".pdb"
+          )
+
+          $developmentNames = @(
+            "BUILD-INFO.txt",
+            "Start-Ladybird.cmd"
+          )
+
+          Get-ChildItem $stage -File -Recurse |
+            Where-Object {
+              $developmentExtensions -contains $_.Extension.ToLowerInvariant() -or
+              $developmentNames -contains $_.Name
+            } |
+            Remove-Item -Force
+
+          # --------------------------------------------------------
+          # 3. Move helper executables from libexec to bin
+          # --------------------------------------------------------
+
+          $libexec = "$stage\libexec"
+
+          if (Test-Path $libexec) {
+            $helperExecutables = @(
+              Get-ChildItem $libexec -Filter "*.exe" -File -Recurse
+            )
+
+            foreach ($helper in $helperExecutables) {
+              $destination = Join-Path $bin $helper.Name
+
+              if (Test-Path $destination) {
+                $sourceHash = (Get-FileHash $helper.FullName -Algorithm SHA256).Hash
+                $targetHash = (Get-FileHash $destination -Algorithm SHA256).Hash
+
+                if ($sourceHash -ne $targetHash) {
+                  throw "Different helper executable already exists: $($helper.Name)"
+                }
+
+                Remove-Item $helper.FullName -Force
+              }
+              else {
+                Move-Item -LiteralPath $helper.FullName -Destination $destination
+              }
+
+              Write-Host "Helper executable: $($helper.Name)"
+            }
+
+            Remove-Item $libexec -Recurse -Force
+          }
+
+          if (-not (Test-Path "$bin\ladybird.exe")) {
+            throw "Main Ladybird executable is missing."
+          }
+
+          # The driver is part of the expected Windows runtime package.
+          if (-not (Test-Path "$bin\ladybird-driver.exe")) {
+            throw "Required ladybird-driver.exe is missing from the package."
+          }
+
+          # --------------------------------------------------------
+          # 4. Discover Qt plugin directories
+          # --------------------------------------------------------
+
+          $pluginDirectoryNames = @(
+            "platforms",
+            "imageformats",
+            "position",
+            "styles",
+            "tls",
+            "sqldrivers",
+            "networkinformation",
+            "iconengines",
+            "printsupport",
+            "generic",
+            "multimedia",
+            "webview"
+          )
+
+          Write-Host "Qt plugin directories are preserved."
+          Write-Host "Common DLL dependencies will be placed in bin."
+
+          # --------------------------------------------------------
+          # 5. Copy vcpkg runtime DLLs into bin
+          # --------------------------------------------------------
+
+          function Copy-DllToBin {
+            param(
+              [string]$Source,
+              [string]$Destination
+            )
+
+            if (-not (Test-Path $Source -PathType Leaf)) {
+              throw "DLL source file missing: $Source"
+            }
+
+            if (Test-Path $Destination -PathType Leaf) {
+              $sourceHash = (Get-FileHash $Source -Algorithm SHA256).Hash
+              $targetHash = (Get-FileHash $Destination -Algorithm SHA256).Hash
+
+              if ($sourceHash -ne $targetHash) {
+                throw "Conflicting DLL versions detected: $(Split-Path $Destination -Leaf)"
+              }
+
+              return
+            }
+
+            Copy-Item -LiteralPath $Source -Destination $Destination
+
+            $sourceHash = (Get-FileHash $Source -Algorithm SHA256).Hash
+            $targetHash = (Get-FileHash $Destination -Algorithm SHA256).Hash
+
+            if ($sourceHash -ne $targetHash) {
+              throw "DLL copy verification failed: $Source"
+            }
+          }
+
+          $vcpkgBinDirectories = @(
+            Get-ChildItem $build -Directory -Filter "bin" -Recurse `
+              -ErrorAction SilentlyContinue |
+              Where-Object {
+                $_.FullName -match '(?i)vcpkg_installed[\\/]x64-windows[\\/]bin$'
+              }
+          )
+
+          foreach ($vcpkgBin in $vcpkgBinDirectories) {
+            Write-Host "Using vcpkg runtime directory: $($vcpkgBin.FullName)"
+
+            Get-ChildItem $vcpkgBin.FullName -Filter "*.dll" -File |
+              ForEach-Object {
+                Copy-DllToBin `
+                  -Source $_.FullName `
+                  -Destination (Join-Path $bin $_.Name)
+              }
+          }
+
+          # --------------------------------------------------------
+          # 6. Flatten duplicate runtime DLLs into bin
+          #
+          # Keep actual Qt plugin DLLs in their plugin directories.
+          # Move ordinary dependency DLLs to bin.
+          # Identical copies are removed after SHA256 verification.
+          # --------------------------------------------------------
+
+          $nestedDlls = @(
+            Get-ChildItem $bin -Filter "*.dll" -File -Recurse |
+              Where-Object {
+                $_.DirectoryName -ne $bin
+              }
+          )
+
+          foreach ($dllFile in $nestedDlls) {
+            $relativeDirectory = $dllFile.Directory.Name.ToLowerInvariant()
+            $isPluginDirectory = $pluginDirectoryNames -contains $relativeDirectory
+            $isQtPlugin = $isPluginDirectory -and
+              $dllFile.Name -match '(?i)^q.*\.dll$'
+
+            $destination = Join-Path $bin $dllFile.Name
+
+            if ($isQtPlugin) {
+              if (Test-Path $destination -PathType Leaf) {
+                $pluginHash = (Get-FileHash $dllFile.FullName -Algorithm SHA256).Hash
+                $rootHash = (Get-FileHash $destination -Algorithm SHA256).Hash
+
+                if ($pluginHash -ne $rootHash) {
+                  throw "Qt plugin conflicts with a bin DLL: $($dllFile.Name)"
+                }
+
+                Remove-Item $destination -Force
+              }
+
+              Write-Host "Keeping Qt plugin: $($dllFile.FullName)"
+              continue
+            }
+
+            if (Test-Path $destination -PathType Leaf) {
+              $sourceHash = (Get-FileHash $dllFile.FullName -Algorithm SHA256).Hash
+              $targetHash = (Get-FileHash $destination -Algorithm SHA256).Hash
+
+              if ($sourceHash -ne $targetHash) {
+                throw "Different DLL versions found in separate folders: $($dllFile.Name)"
+              }
+
+              Remove-Item $dllFile.FullName -Force
+              Write-Host "Removed identical DLL copy: $($dllFile.Name)"
+            }
+            else {
+              Move-Item -LiteralPath $dllFile.FullName -Destination $destination
+              Write-Host "Moved dependency to bin: $($dllFile.Name)"
+            }
+          }
+
+          # --------------------------------------------------------
+          # 7. Discover runtime dependency search locations
+          # --------------------------------------------------------
+
+          $searchRoots = @(
+            $build,
+            "C:\lb\src",
+            "C:\lb\tools",
+            "C:\Program Files\LLVM\bin",
+            $env:VCToolsRedistDir,
+            $env:VCToolsInstallDir
+          ) | Where-Object {
+            -not [string]::IsNullOrWhiteSpace($_) -and
+            (Test-Path $_ -PathType Container)
+          } | Select-Object -Unique
+
+          $pathDirectories = @(
+            $env:PATH -split ';' |
+              Where-Object {
+                -not [string]::IsNullOrWhiteSpace($_)
+              } |
+              ForEach-Object {
+                $_.Trim('"')
+              } |
+              Where-Object {
+                Test-Path $_ -PathType Container
+              }
+          ) | Select-Object -Unique
+
+          $systemDirectories = @(
+            "$env:SystemRoot\System32",
+            "$env:SystemRoot\SysWOW64",
+            "$env:SystemRoot"
+          )
+
+          $dumpbin = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+
+          if (-not $dumpbin) {
+            throw "dumpbin.exe is unavailable."
+          }
+
+          function Get-ImportedDlls {
+            param([string]$FilePath)
+
+            $output = & dumpbin.exe /nologo /dependents $FilePath 2>&1
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "dumpbin failed: $FilePath"
+            }
+
+            return @(
+              $output | ForEach-Object {
+                $line = "$_".Trim()
+
+                if ($line -match '^(?<dll>[A-Za-z0-9_.+-]+\.dll)$') {
+                  $Matches.dll
+                }
+              } | Select-Object -Unique
+            )
+          }
+
+          function Find-DllInDirectories {
+            param(
+              [string]$Name,
+              [string[]]$Directories
+            )
+
+            foreach ($directory in $Directories) {
+              $candidate = Join-Path $directory $Name
+
+              if (Test-Path $candidate -PathType Leaf) {
+                return (Get-Item $candidate).FullName
+              }
+            }
+
+            return $null
+          }
+
+          function Find-DllRecursive {
+            param(
+              [string]$Name,
+              [string[]]$Roots
+            )
+
+            foreach ($root in $Roots) {
+              if (-not (Test-Path $root -PathType Container)) {
+                continue
+              }
+
+              $found = Get-ChildItem $root `
+                -Filter $Name `
+                -File `
+                -Recurse `
+                -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+
+              if ($found) {
+                return $found.FullName
+              }
+            }
+
+            return $null
+          }
+
+          # --------------------------------------------------------
+          # 8. Resolve all imported DLLs into bin
+          #
+          # This includes dependencies imported by Qt plugins.
+          # The Windows application directory is bin.
+          # --------------------------------------------------------
+
+          for ($pass = 1; $pass -le 8; $pass++) {
+            Write-Host "Dependency resolution pass $pass"
+
+            $changed = $false
+
+            $peFiles = @(
+              Get-ChildItem $stage -File -Recurse |
+                Where-Object {
+                  $_.Extension -match '(?i)^\.(exe|dll)$'
+                }
+            )
+
+            foreach ($pe in $peFiles) {
+              foreach ($dll in (Get-ImportedDlls $pe.FullName)) {
+                if ($dll -match '^(?i:api-ms-win-|ext-ms-win-)') {
+                  continue
+                }
+
+                $rootDll = Join-Path $bin $dll
+
+                if (Test-Path $rootDll -PathType Leaf) {
+                  continue
+                }
+
+                $localDll = Join-Path $pe.DirectoryName $dll
+
+                if (Test-Path $localDll -PathType Leaf) {
+                  $localHash = (Get-FileHash $localDll -Algorithm SHA256).Hash
+
+                  Copy-DllToBin `
+                    -Source $localDll `
+                    -Destination $rootDll
+
+                  if (Test-Path $localDll) {
+                    $rootHash = (Get-FileHash $rootDll -Algorithm SHA256).Hash
+
+                    if ($localHash -eq $rootHash) {
+                      Remove-Item $localDll -Force
+                    }
+                  }
+
+                  $changed = $true
+                  continue
+                }
+
+                if (Find-DllInDirectories $dll $systemDirectories) {
+                  continue
+                }
+
+                $source = Find-DllRecursive $dll $searchRoots
+
+                if (-not $source) {
+                  $source = Find-DllInDirectories $dll $pathDirectories
+                }
+
+                if (-not $source) {
+                  throw "Unable to locate runtime dependency: $dll (required by $($pe.FullName))"
+                }
+
+                Copy-DllToBin `
+                  -Source $source `
+                  -Destination $rootDll
+
+                Write-Host "Resolved dependency into bin: $dll"
+                $changed = $true
+              }
+            }
+
+            if (-not $changed) {
+              break
+            }
+          }
+
+          # --------------------------------------------------------
+          # 9. Remove identical DLL copies from non-plugin folders
+          # --------------------------------------------------------
+
+          $remainingNestedDlls = @(
+            Get-ChildItem $bin -Filter "*.dll" -File -Recurse |
+              Where-Object {
+                $_.DirectoryName -ne $bin
+              }
+          )
+
+          foreach ($dllFile in $remainingNestedDlls) {
+            $relativeDirectory = $dllFile.Directory.Name.ToLowerInvariant()
+            $isPluginDirectory = $pluginDirectoryNames -contains $relativeDirectory
+            $isQtPlugin = $isPluginDirectory -and
+              $dllFile.Name -match '(?i)^q.*\.dll$'
+
+            if ($isQtPlugin) {
+              continue
+            }
+
+            $rootDll = Join-Path $bin $dllFile.Name
+
+            if (Test-Path $rootDll -PathType Leaf) {
+              $sourceHash = (Get-FileHash $dllFile.FullName -Algorithm SHA256).Hash
+              $targetHash = (Get-FileHash $rootDll -Algorithm SHA256).Hash
+
+              if ($sourceHash -ne $targetHash) {
+                throw "Conflicting nested DLL remains: $($dllFile.FullName)"
+              }
+
+              Remove-Item $dllFile.FullName -Force
+            }
+          }
+
+          # --------------------------------------------------------
+          # 10. Final dependency audit
+          # --------------------------------------------------------
+
+          $missing = @()
+
+          $peFiles = @(
+            Get-ChildItem $stage -File -Recurse |
+              Where-Object {
+                $_.Extension -match '(?i)^\.(exe|dll)$'
+              }
+          )
+
+          foreach ($pe in $peFiles) {
+            foreach ($dll in (Get-ImportedDlls $pe.FullName)) {
+              if ($dll -match '^(?i:api-ms-win-|ext-ms-win-)') {
+                continue
+              }
+
+              $rootDll = Join-Path $bin $dll
+              $localDll = Join-Path $pe.DirectoryName $dll
+
+              if (Test-Path $rootDll -PathType Leaf) {
+                continue
+              }
+
+              if (Test-Path $localDll -PathType Leaf) {
+                continue
+              }
+
+              if (Find-DllInDirectories $dll $systemDirectories) {
+                continue
+              }
+
+              $missing += "$($pe.FullName) -> $dll"
+            }
+          }
+
+          if ($missing.Count -gt 0) {
+            Write-Host "Missing runtime dependencies:"
+
+            $missing | ForEach-Object {
+              Write-Host $_
+            }
+
+            throw "Runtime dependency audit failed."
+          }
+
+          # --------------------------------------------------------
+          # 11. Verify lb-win style directory layout
+          # --------------------------------------------------------
+
+          if (-not (Test-Path "$bin\ladybird.exe")) {
+            throw "Main browser executable missing."
+          }
+
+          if (-not (Test-Path "$bin\ladybird-driver.exe")) {
+            throw "Required ladybird-driver.exe missing."
+          }
+
+          if (-not (Test-Path "$stage\share")) {
+            throw "Runtime share directory missing."
+          }
+
+          if (Test-Path "$stage\include") {
+            throw "Development include directory remains."
+          }
+
+          if (Test-Path "$stage\libexec") {
+            throw "libexec directory should have been moved into bin."
+          }
+
+          $remainingCmake = @(
+            Get-ChildItem "$stage\share\Ladybird","$stage\share\Lagom" `
+              -Filter "*.cmake" -File -Recurse `
+              -ErrorAction SilentlyContinue
+          )
+
+          if ($remainingCmake.Count -gt 0) {
+            throw "CMake development metadata remains in runtime package."
+          }
+
+          $badFiles = @(
+            Get-ChildItem $stage -File -Recurse |
+              Where-Object {
+                $developmentExtensions -contains $_.Extension.ToLowerInvariant() -or
+                $developmentNames -contains $_.Name
+              }
+          )
+
+          if ($badFiles.Count -gt 0) {
+            $badFiles | ForEach-Object {
+              Write-Host "Unexpected development file: $($_.FullName)"
+            }
+
+            throw "Development files remain in runtime package."
+          }
+
+          $finalFiles = @(Get-ChildItem $stage -File -Recurse)
+          $finalDlls = @(Get-ChildItem $bin -Filter "*.dll" -File)
+          $finalPlugins = @(
+            Get-ChildItem $bin -Filter "*.dll" -File -Recurse |
+              Where-Object {
+                $_.DirectoryName -ne $bin
+              }
+          )
+
+          Write-Host "Final runtime file count: $($finalFiles.Count)"
+          Write-Host "DLLs in bin root: $($finalDlls.Count)"
+          Write-Host "Qt plugin DLLs in plugin folders: $($finalPlugins.Count)"
+          Write-Host "Runtime dependency audit passed."
+          Write-Host "lb-win style runtime packaging completed."
+
+                    # Remove empty runtime directories
+          foreach ($directory in @(
+              "$stage\lib",
+              "$stage\share\Ladybird"
+          )) {
+              if (Test-Path $directory -PathType Container) {
+                  $items = @(Get-ChildItem $directory -Force)
+
+                  if ($items.Count -eq 0) {
+                      Remove-Item $directory -Force
+                      Write-Host "Removed empty directory: $directory"
+                  }
+              }
+          }
+      # ==========================================================
+      # 11. Browser startup smoke test
+      # ==========================================================
+
+      - name: Browser startup smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $browser = "C:\lb\stage\bin\ladybird.exe"
+          $workingDirectory = "C:\lb\stage\bin"
+
+          $stdout = "C:\lb\tmp\ladybird-stdout.log"
+          $stderr = "C:\lb\tmp\ladybird-stderr.log"
+
+          if (-not (Test-Path $browser)) {
+            throw "Staged browser executable missing."
+          }
+
+          Remove-Item $stdout, $stderr `
+            -Force `
+            -ErrorAction SilentlyContinue
+
+          $env:LADYBIRD_ATTACH_CONSOLE = "1"
+
+          $process = Start-Process `
+            -FilePath $browser `
+            -WorkingDirectory $workingDirectory `
+            -PassThru `
+            -RedirectStandardOutput $stdout `
+            -RedirectStandardError $stderr
+
+          $rootPid = $process.Id
+
+          try {
+            Start-Sleep -Seconds 10
+            $process.Refresh()
+
+            $output = ""
+
+            if (Test-Path $stdout) {
+              $output += Get-Content $stdout -Raw
+            }
+
+            if (Test-Path $stderr) {
+              $output += Get-Content $stderr -Raw
+            }
+
+            if (
+              $output -match "Failed to connect to RequestServer|Failed to receive message_id"
+            ) {
+              Write-Host $output
+              throw "RequestServer/IPC startup failure."
+            }
+
+            if ($process.HasExited -and $process.ExitCode -ne 0) {
+              Write-Host $output
+              throw "Browser exited with code $($process.ExitCode)."
+            }
+
+            if ($process.HasExited) {
+              Write-Host $output
+              throw "Browser exited before the startup check completed."
+            }
+
+            Write-Host "Browser process remained alive for 10 seconds."
+          }
+          finally {
+            $processIds = [System.Collections.Generic.HashSet[int]]::new()
+            [void]$processIds.Add([int]$rootPid)
+
+            for ($pass = 1; $pass -le 10; $pass++) {
+              $changed = $false
+
+              $children = Get-CimInstance Win32_Process `
+                -ErrorAction SilentlyContinue
+
+              foreach ($child in $children) {
+                $parentId = [int]$child.ParentProcessId
+                $childId = [int]$child.ProcessId
+
+                if (
+                  $processIds.Contains($parentId) -and
+                  -not $processIds.Contains($childId)
+                ) {
+                  [void]$processIds.Add($childId)
+                  $changed = $true
+                }
+              }
+
+              if (-not $changed) {
+                break
+              }
+            }
+
+            foreach ($id in ($processIds | Sort-Object -Descending)) {
+              Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+      # ==========================================================
+      # 12. Create Portable ZIP
+      # ==========================================================
+
+      - name: Create Portable ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $stage = "C:\lb\stage"
+          $dist = "C:\lb\dist"
+          $zip = "$dist\Ladybird Windows Portable.zip"
+
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+          Remove-Item $zip -Force -ErrorAction SilentlyContinue
+
+          Compress-Archive `
+            -Path "$stage\*" `
+            -DestinationPath $zip `
+            -CompressionLevel Optimal
+
+          if (-not (Test-Path $zip)) {
+            throw "Portable ZIP creation failed."
+          }
+
+          if ((Get-Item $zip).Length -le 0) {
+            throw "Portable ZIP is empty."
+          }
+
+          Write-Host "Portable ZIP created."
+          Write-Host "Size: $((Get-Item $zip).Length) bytes"
+
+      # ==========================================================
+      # 13. Create 64-bit Inno Setup installer
+      # ==========================================================
+
+      - name: Create 64-bit Inno Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $stage = "C:\lb\stage"
+          $dist = "C:\lb\dist"
+          $iss = "C:\lb\Ladybird.iss"
+          $iscc = "C:\lb\tools\InnoSetup\ISCC.exe"
+
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler missing: $iscc"
+          }
+
+          if (-not (Test-Path "$stage\bin\ladybird.exe")) {
+            throw "ladybird.exe missing from installer source."
+          }
+
+          $script = @'
+          #define MyAppName "Ladybird"
+          #define MyAppVersion "1.0.0"
+
+          [Setup]
+          AppId={{B1E2AFA5-7D65-4E4C-9C3A-7B7B6B7E1001}
+          AppName={#MyAppName}
+          AppVersion={#MyAppVersion}
+          AppVerName=Ladybird
+          UninstallDisplayName=Ladybird
+          AppPublisher=LadybirdBrowser
+          DefaultDirName={autopf}\Ladybird
+          DefaultGroupName=Ladybird
+          OutputDir=C:\lb\dist
+          OutputBaseFilename=Ladybird Windows Setup
+          ArchitecturesAllowed=x64
+          ArchitecturesInstallIn64BitMode=x64
+          PrivilegesRequired=admin
+          Compression=lzma2
+          SolidCompression=yes
+          UninstallDisplayIcon={app}\bin\ladybird.exe
+          WizardStyle=modern
+
+          [Tasks]
+          Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
+
+          [Files]
+          Source: "C:\lb\stage\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+          [Icons]
+          Name: "{autoprograms}\Ladybird"; Filename: "{app}\bin\ladybird.exe"
+          Name: "{autodesktop}\Ladybird"; Filename: "{app}\bin\ladybird.exe"; Tasks: desktopicon
+
+          [Run]
+          Filename: "{app}\bin\ladybird.exe"; Description: "Launch Ladybird"; Flags: postinstall nowait skipifsilent
+          '@
+
+          [System.IO.File]::WriteAllText(
+            $iss,
+            $script,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          Push-Location C:\lb
+
+          try {
+            & $iscc $iss
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Inno Setup compilation failed."
+            }
+          }
+          finally {
+            Pop-Location
+          }
+
+          $setup = "$dist\Ladybird Windows Setup.exe"
+
+          if (-not (Test-Path $setup)) {
+            throw "Setup EXE was not created."
+          }
+
+          if ((Get-Item $setup).Length -le 0) {
+            throw "Setup EXE is empty."
+          }
+
+          Write-Host "Installer created."
+          Write-Host "Size: $((Get-Item $setup).Length) bytes"
+
+      # ==========================================================
+      # 14. Verify final packages
+      # ==========================================================
+
+      - name: Verify final packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $dist = "C:\lb\dist"
+
+          $setup = "$dist\Ladybird Windows Setup.exe"
+          $portable = "$dist\Ladybird Windows Portable.zip"
+
+          foreach ($file in @($setup, $portable)) {
+            if (-not (Test-Path $file)) {
+              throw "Package missing: $file"
+            }
+
+            if ((Get-Item $file).Length -le 0) {
+              throw "Package is empty: $file"
+            }
+
+            Write-Host "Verified: $file"
+            Write-Host "Size: $((Get-Item $file).Length) bytes"
+          }
+
+          $unexpectedFiles = @(
+            Get-ChildItem $dist -File |
+              Where-Object {
+                $_.Name -notin @(
+                  "Ladybird Windows Setup.exe",
+                  "Ladybird Windows Portable.zip"
+                )
+              }
+          )
+
+          if ($unexpectedFiles.Count -gt 0) {
+            $unexpectedFiles | ForEach-Object {
+              Write-Host "Unexpected output: $($_.FullName)"
+            }
+
+            throw "Unexpected files found in distribution directory."
+          }
+
+          Write-Host "Both final packages verified."
+
+      # ==========================================================
+      # 15. Compiler cache statistics
+      # ==========================================================
+
+      - name: Show compiler cache statistics
+        if: always()
+        shell: pwsh
+        run: |
+          $sccache = "C:\lb\tools\sccache\sccache.exe"
+
+          if (Test-Path $sccache) {
+            try {
+              & $sccache --show-stats
+            }
+            catch {
+              Write-Warning "sccache statistics unavailable."
+            }
+
+            try {
+              & $sccache --stop-server
+            }
+            catch {
+              Write-Warning "sccache server was not running."
+            }
+          }
+
+          exit 0
+
+      # ==========================================================
+      # 16. Prepare artifact upload
+      # ==========================================================
+
+      - name: Prepare GitHub artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $upload = "$env:GITHUB_WORKSPACE\dist"
+
+          if (Test-Path $upload) {
+            Remove-Item $upload -Recurse -Force
+          }
+
+          New-Item -ItemType Directory -Force -Path $upload | Out-Null
+
+          Copy-Item `
+            "C:\lb\dist\Ladybird Windows Setup.exe" `
+            $upload
+
+          Copy-Item `
+            "C:\lb\dist\Ladybird Windows Portable.zip" `
+            $upload
+
+          $files = @(Get-ChildItem $upload -File)
+
+          if ($files.Count -ne 2) {
+            throw "Artifact directory must contain exactly two package files."
+          }
+
+          Write-Host "Artifact upload directory prepared."
+
+          $files | ForEach-Object {
+            Write-Host $_.Name
+          }
+
+      # ==========================================================
+      # 17. Upload artifacts
+      # ==========================================================
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ladybird-Windows-x64-Performance-${{ inputs.optimization }}
+          path: |
+            dist/Ladybird Windows Setup.exe
+            dist/Ladybird Windows Portable.zip
+          if-no-files-found: error
+          retention-days: 14
+
+) {
+            throw "Unable to verify vcpkg source commit."
+          }
+
+          $bootstrap = Join-Path $root "bootstrap-vcpkg.bat"
+          if (-not (Test-Path $bootstrap -PathType Leaf)) {
+            throw "Official vcpkg bootstrap script is missing."
+          }
+
+          & $bootstrap -disableMetrics
+          if ($LASTEXITCODE -ne 0) {
+            throw "Latest vcpkg bootstrap failed."
+          }
+
+          $exe = Join-Path $root "vcpkg.exe"
+          if (-not (Test-Path $exe -PathType Leaf)) {
+            throw "Bootstrapped vcpkg.exe is missing."
+          }
+
+          $versionOutput = (& $exe version 2>&1 | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($versionOutput)) {
+            throw "Unable to query the installed vcpkg version."
+          }
+
+          "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
+          "VCPKG_EXECUTABLE=$exe" >> $env:GITHUB_ENV
+          "vcpkg_commit=$vcpkgCommit" >> $env:GITHUB_OUTPUT
+
+          Write-Host "Latest official vcpkg commit: $vcpkgCommit"
+          Write-Host $versionOutput
+
+      # ==========================================================
+      # 5. Verify tools
+      # ==========================================================
+
+      - name: Verify Windows build tools and short paths
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          foreach ($command in @(
+            "ninja.exe",
+            "clang-cl.exe",
+            "cmake.exe",
+            "rc.exe",
+            "sccache.exe",
+            "nasm.exe",
+            "pkgconf.exe"
+          )) {
+            if (-not (Get-Command $command -ErrorAction SilentlyContinue)) {
+              throw "Required command missing: $command"
+            }
+          }
+
+          if (-not (Test-Path "C:\lb\tools\sccache\sccache.exe")) {
+            throw "sccache executable missing."
+          }
+
+          if ($env:TMP -ne "C:\lb\tmp") {
+            throw "TMP is not using the short path."
+          }
+
+          if ($env:TEMP -ne "C:\lb\tmp") {
+            throw "TEMP is not using the short path."
+          }
+
+          Write-Host "All build tools found."
+          Write-Host "Short paths verified."
+
+
+      # ==========================================================
+      # 6. Restore caches
+      # ==========================================================
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: C:\lb\cache\vcpkg
+          key: ladybird-vcpkg-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-${{ steps.upstream.outputs.vcpkg_hash }}
+          restore-keys: |
+            ladybird-vcpkg-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-
+            ladybird-vcpkg-${{ runner.os }}-x64-v3-
+
+      - name: Restore Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: C:\lb\cache\cargo
+          key: ladybird-cargo-${{ runner.os }}-${{ steps.rust.outputs.rust_version }}-${{ steps.upstream.outputs.cargo_hash }}
+          restore-keys: |
+            ladybird-cargo-${{ runner.os }}-${{ steps.rust.outputs.rust_version }}-
+
+      - name: Restore sccache cache
+        uses: actions/cache@v4
+        with:
+          path: C:\lb\cache\sccache
+          key: ladybird-sccache-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}-${{ steps.upstream.outputs.short }}
+          restore-keys: |
+            ladybird-sccache-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}-
+            ladybird-sccache-${{ runner.os }}-x64-v3-
+
+      # ==========================================================
+      # 6.5. Connect vcpkg binary cache
+      # ==========================================================
+
+      - name: Configure vcpkg binary cache
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $cache = "C:\lb\cache\vcpkg"
+
+          New-Item -ItemType Directory -Force -Path $cache | Out-Null
+
+          # Ladybird adds its own binary cache source.
+          # This adds the GitHub Actions persistent cache as an additional source.
+          "VCPKG_BINARY_SOURCES=files,C:/lb/cache/vcpkg,readwrite" >> $env:GITHUB_ENV
+
+          Write-Host "vcpkg binary cache configured."
+          Write-Host "Cache directory: $cache"
+
+      # ==========================================================
+      # 7. Configure sccache
+      # ==========================================================
+
+      - name: Configure sccache for C C++ and Rust
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $sccache = "C:\lb\tools\sccache\sccache.exe"
+
+          if (-not (Test-Path $sccache)) {
+            throw "sccache executable missing."
+          }
+
+          "RUSTC_WRAPPER=$sccache" >> $env:GITHUB_ENV
+          "SCCACHE_DIR=C:\lb\cache\sccache" >> $env:GITHUB_ENV
+          "SCCACHE_CACHE_SIZE=4G" >> $env:GITHUB_ENV
+          "CCACHE_DISABLE=1" >> $env:GITHUB_ENV
+
+          & $sccache --start-server
+          if ($LASTEXITCODE -ne 0) {
+            throw "Unable to start sccache server."
+          }
+
+          & $sccache --zero-stats
+          if ($LASTEXITCODE -ne 0) {
+            throw "Unable to reset sccache statistics."
+          }
+
+          Write-Host "sccache server started."
+
+
+      # ==========================================================
+      # 8. Patch upstream build configuration
+      # ==========================================================
+
+      - name: Apply Windows fixes and performance configuration
+        shell: pwsh
+        working-directory: C:\lb\src
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # --------------------------------------------------------
+          # FontSkia.cpp patch
+          # --------------------------------------------------------
+
+          $fontPath = "Services/Compositor/FontSkia.cpp"
+
+          if (-not (Test-Path $fontPath)) {
+            throw "FontSkia.cpp missing."
+          }
+
+          $fontContent = Get-Content $fontPath -Raw
+
+          $fontPattern = '(?m)^([ \t]*)static bool s_use_test_font_rendering\s*\{\s*false\s*\};[ \t]*$'
+
+          $fontMatches = [regex]::Matches($fontContent, $fontPattern)
+
+          if ($fontMatches.Count -eq 1) {
+            $fontContent = [regex]::Replace(
+              $fontContent,
+              $fontPattern,
+              '${1}[[maybe_unused]] static bool s_use_test_font_rendering { false };'
+            )
+          }
+          elseif ($fontMatches.Count -gt 1) {
+            throw "Multiple s_use_test_font_rendering declarations found."
+          }
+          elseif (
+            $fontContent -notmatch '(?m)^\s*\[\[maybe_unused\]\]\s+static bool s_use_test_font_rendering'
+          ) {
+            throw "Unable to locate expected FontSkia.cpp declaration."
+          }
+
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) $fontPath),
+            $fontContent,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          # --------------------------------------------------------
+          # Use one consistent x86-64-v3 target for Ladybird and vcpkg dependencies.
+          # This intentionally requires CPUs supporting the x86-64-v3 feature level.
+          # --------------------------------------------------------
+
+          $cpuPath = "Meta/CMake/compile_options.cmake"
+          $tripletPath = "Meta/CMake/vcpkg/release-triplets/x64-windows.cmake"
+
+          foreach ($path in @($cpuPath, $tripletPath)) {
+            if (-not (Test-Path $path)) {
+              throw "Required upstream x64 build configuration missing: $path"
+            }
+          }
+
+          $cpuContent = Get-Content $cpuPath -Raw
+          $tripletContent = Get-Content $tripletPath -Raw
+
+          if ($cpuContent -notmatch '-march=x86-64-v2' -or
+              $cpuContent -notmatch '-Ctarget-cpu=x86-64-v2') {
+            throw "Expected upstream x86-64-v2 baseline settings were not found."
+          }
+
+          # Upstream defaults to x86-64-v2; raise both native code generators to x86-64-v3.
+          # C++/C uses Clang's -march and Rust uses rustc's matching target-cpu.
+          $cpuContent = $cpuContent.Replace('-march=x86-64-v2', '-march=x86-64-v3')
+          $cpuContent = $cpuContent.Replace('-Ctarget-cpu=x86-64-v2', '-Ctarget-cpu=x86-64-v3')
+          [System.IO.File]::WriteAllText(
+            $cpuPath,
+            $cpuContent,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          if ($cpuContent -match '-march=x86-64-v2| -Ctarget-cpu=x86-64-v2|mpclmul' -or
+              $tripletContent -match 'x86-64-v2|mpclmul') {
+            throw "Unexpected lower baseline or unsupported PCLMUL flag remains."
+          }
+
+          if ($cpuContent -notmatch '-march=x86-64-v3' -or
+              $cpuContent -notmatch '-Ctarget-cpu=x86-64-v3') {
+            throw "x86-64-v3 CPU target patch did not apply to both C++ and Rust."
+          }
+
+          # vcpkg builds third-party C/C++ dependencies separately from Ladybird.
+          # Apply the same ISA baseline inside the triplet, not just the main build.
+          # vcpkg invokes clang-cl through its MSVC-compatible driver interface.
+          # Route Clang-only ISA flags through /clang: to avoid cl.exe option parsing.
+          if ($tripletContent -notmatch 'VCPKG_C_FLAGS.*?/clang:-march=x86-64-v3') {
+            $tripletContent = $tripletContent.TrimEnd() + @'
+
+          string(APPEND VCPKG_C_FLAGS " /clang:-march=x86-64-v3")
+          string(APPEND VCPKG_CXX_FLAGS " /clang:-march=x86-64-v3")
+          '@ + "`r`n"
+          }
+
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) $tripletPath),
+            $tripletContent,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          $verifyTriplet = Get-Content $tripletPath -Raw
+          if ($verifyTriplet -notmatch 'VCPKG_C_FLAGS.*?/clang:-march=x86-64-v3' -or
+              $verifyTriplet -notmatch 'VCPKG_CXX_FLAGS.*?/clang:-march=x86-64-v3') {
+            throw "vcpkg C/C++ flags are not correctly configured for clang-cl x86-64-v3."
+          }
+
+          Write-Host "x86-64-v3 verified for Ladybird C++/Rust and vcpkg C/C++ dependencies."
+
+          # --------------------------------------------------------
+          # Windows CMake preset patch
+          # --------------------------------------------------------
+
+          $presetPath = "Meta/CMake/presets/CMakeWindowsPresets.json"
+
+          if (-not (Test-Path $presetPath)) {
+            throw "CMakeWindowsPresets.json missing."
+          }
+
+          $presets = Get-Content $presetPath -Raw |
+            ConvertFrom-Json -AsHashtable
+
+          $windowsBase = $presets.configurePresets |
+            Where-Object { $_.name -eq "windows_base" } |
+            Select-Object -First 1
+
+          if (-not $windowsBase) {
+            throw "windows_base configure preset missing."
+          }
+
+          if (-not $windowsBase.cacheVariables) {
+            $windowsBase.cacheVariables = @{}
+          }
+
+          $windowsBase.cacheVariables["LADYBIRD_BASELINE_CPU_TARGET"] = "ON"
+          $windowsBase.cacheVariables["CMAKE_C_COMPILER_LAUNCHER"] = "C:/lb/tools/sccache/sccache.exe"
+          $windowsBase.cacheVariables["CMAKE_CXX_COMPILER_LAUNCHER"] = "C:/lb/tools/sccache/sccache.exe"
+          $windowsBase.cacheVariables["CMAKE_INSTALL_PREFIX"] = "C:/lb/stage"
+
+          $optimization = "${{ inputs.optimization }}"
+          if ($optimization -notin @("baseline", "thinlto")) {
+            throw "Unsupported optimization mode: $optimization"
+          }
+
+          if ($optimization -eq "thinlto") {
+            foreach ($key in @(
+              "CMAKE_C_FLAGS",
+              "CMAKE_CXX_FLAGS",
+              "CMAKE_EXE_LINKER_FLAGS",
+              "CMAKE_SHARED_LINKER_FLAGS"
+            )) {
+              $current = [string]$windowsBase.cacheVariables[$key]
+              if ($current -notmatch '(?i)-flto=thin') {
+                $windowsBase.cacheVariables[$key] = ($current + " /clang:-flto=thin").Trim()
+              }
+            }
+            Write-Host "ThinLTO enabled for C/C++ compilation and linking."
+          }
+          else {
+            Write-Host "x86-64-v3 Release target selected."
+          }
+
+          $json = ConvertTo-Json -InputObject $presets -Depth 100
+
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) $presetPath),
+            $json,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          # --------------------------------------------------------
+          # Verify preset JSON
+          # --------------------------------------------------------
+
+          $verify = Get-Content $presetPath -Raw |
+            ConvertFrom-Json -AsHashtable
+
+          $verifyWindows = $verify.configurePresets |
+            Where-Object { $_.name -eq "windows_base" } |
+            Select-Object -First 1
+
+          if ($verifyWindows.cacheVariables["LADYBIRD_BASELINE_CPU_TARGET"] -ne "ON") {
+            throw "Ladybird baseline CPU target option is not ON."
+          }
+
+          if ($verifyWindows.cacheVariables["CMAKE_C_COMPILER_LAUNCHER"] -ne "C:/lb/tools/sccache/sccache.exe") {
+            throw "C compiler launcher configuration failed."
+          }
+
+          if ($verifyWindows.cacheVariables["CMAKE_CXX_COMPILER_LAUNCHER"] -ne "C:/lb/tools/sccache/sccache.exe") {
+            throw "C++ compiler launcher configuration failed."
+          }
+
+          if ($verifyWindows.cacheVariables["CMAKE_INSTALL_PREFIX"] -ne "C:/lb/stage") {
+            throw "Install prefix configuration failed."
+          }
+
+          Write-Host "Windows preset patched successfully."
+          Write-Host "Main Ladybird CPU target: x86-64-v3."
+          Write-Host "vcpkg dependency CPU target: x86-64-v3."
+
+      # ==========================================================
+      # 9. Build and install
+      # ==========================================================
+
+      - name: Free disk space before Ladybird build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+
+          function Get-FreeSpaceGB {
+            $drive = Get-PSDrive C
+            return [math]::Round($drive.Free / 1GB, 2)
+          }
+
+          $before = Get-FreeSpaceGB
+          Write-Host "Free space before cleanup: $before GB"
+
+          $cleanupPaths = @(
+            "C:\Program Files\Android",
+            "C:\Program Files\Docker",
+            "C:\Program Files\MySQL",
+            "C:\Program Files\MongoDB",
+            "C:\Program Files\R",
+            "C:\Program Files\Microsoft SQL Server",
+            "C:\hostedtoolcache\windows\go",
+            "C:\hostedtoolcache\windows\Ruby",
+            "C:\hostedtoolcache\windows\Java_Temurin-Hotspot_jdk",
+            "C:\hostedtoolcache\windows\stack",
+            "C:\ghcup",
+            "C:\mingw64"
+          )
+
+          foreach ($path in $cleanupPaths) {
+            if (Test-Path $path) {
+              Write-Host "Removing unused software: $path"
+              Remove-Item $path -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          $tempPaths = @(
+            "C:\Users\runneradmin\AppData\Local\Temp",
+            "C:\Windows\Temp"
+          )
+
+          foreach ($path in $tempPaths) {
+            if (Test-Path $path) {
+              Get-ChildItem $path -Force -ErrorAction SilentlyContinue |
+                Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          $after = Get-FreeSpaceGB
+          Write-Host "Free space after cleanup: $after GB"
+          Write-Host "Disk space recovered: $([math]::Round($after - $before, 2)) GB"
+
+          if ($after -lt 15) {
+            Write-Warning "Less than 15 GB free before compilation."
+          }
+
+
+      - name: Build and install Ladybird
+        shell: pwsh
+        working-directory: C:\lb\src
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $jobs = 2
+
+          Write-Host "Upstream commit: ${{ steps.upstream.outputs.sha }}"
+          Write-Host "Build jobs: $jobs"
+
+          clang-cl --version
+          cmake --version
+          ninja --version
+          rustc --version
+          sccache --version
+
+          python Meta/ladybird.py install --jobs "$jobs"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Official Ladybird build/install failed."
+          }
+
+          Write-Host "Ladybird build command completed."
+
+          $buildDir = "C:\lb\src\Build\release"
+          $cacheFile = "$buildDir\CMakeCache.txt"
+          $ninjaFile = "$buildDir\build.ninja"
+
+          if (-not (Test-Path $cacheFile)) {
+            throw "CMakeCache.txt missing."
+          }
+
+          if (-not (Test-Path $ninjaFile)) {
+            throw "build.ninja missing."
+          }
+
+          # Parse CMakeCache by variable name.
+          # Do not require a specific cache type such as STRING.
+
+          $cacheValues = @{}
+
+          foreach ($line in Get-Content $cacheFile) {
+            if ($line -match '^([^:#=]+):[^=]*=(.*)$') {
+              $cacheValues[$Matches[1]] = $Matches[2].Trim()
+            }
+          }
+
+          if ($cacheValues["LADYBIRD_BASELINE_CPU_TARGET"] -ne "ON") {
+            throw "LADYBIRD_BASELINE_CPU_TARGET is not ON."
+          }
+
+          function Normalize-CMakePath {
+            param([string]$Value)
+
+            if ($null -eq $Value) {
+              return ""
+            }
+
+            return $Value.Trim().Trim('"').Replace('\', '/').TrimEnd('/').ToLowerInvariant()
+          }
+
+          $expectedSccache = "c:/lb/tools/sccache/sccache.exe"
+
+          $actualC = Normalize-CMakePath $cacheValues["CMAKE_C_COMPILER_LAUNCHER"]
+          $actualCxx = Normalize-CMakePath $cacheValues["CMAKE_CXX_COMPILER_LAUNCHER"]
+
+          if ($actualC -ne $expectedSccache) {
+            throw "C compiler launcher mismatch. Actual: $actualC"
+          }
+
+          if ($actualCxx -ne $expectedSccache) {
+            throw "C++ compiler launcher mismatch. Actual: $actualCxx"
+          }
+
+          $actualInstall = Normalize-CMakePath $cacheValues["CMAKE_INSTALL_PREFIX"]
+
+          if ($actualInstall -ne "c:/lb/stage") {
+            throw "CMake install prefix mismatch. Actual: $actualInstall"
+          }
+
+          $ninjaContent = Get-Content $ninjaFile -Raw
+
+          if ($ninjaContent -notmatch '(?i)sccache\.exe') {
+            throw "Ninja rules do not contain sccache."
+          }
+
+          if ($ninjaContent -match 'x86-64-v2|mpclmul' -or $ninjaContent -notmatch 'x86-64-v3') {
+            throw "Ninja rules are missing x86-64-v3 or contain an unexpected PCLMUL flag."
+          }
+
+          $optimization = "${{ inputs.optimization }}"
+          if ($optimization -eq "thinlto") {
+            if ($cacheValues["CMAKE_CXX_FLAGS"] -notmatch '(?i)-flto=thin' -or
+                $cacheValues["CMAKE_EXE_LINKER_FLAGS"] -notmatch '(?i)-flto=thin' -or
+                $ninjaContent -notmatch '(?i)flto=thin') {
+              throw "ThinLTO flags missing from CMakeCache or Ninja rules."
+            }
+          }
+          elseif ($cacheValues["CMAKE_CXX_FLAGS"] -match '(?i)-flto=thin' -or
+                  $cacheValues["CMAKE_EXE_LINKER_FLAGS"] -match '(?i)-flto=thin') {
+            throw "Baseline build unexpectedly contains ThinLTO flags."
+          }
+
+          if ($ninjaContent -match '-march=native|x86-64-v2|mpclmul') {
+            throw "Host-specific, lower-baseline, or unsupported CPU flags found in Ninja rules."
+          }
+
+          if ($ninjaContent -notmatch '-march=x86-64-v3' -or
+              $ninjaContent -notmatch 'target-cpu=x86-64-v3') {
+            throw "x86-64-v3 compile targets for C++ and Rust are missing from generated build rules."
+          }
+
+          Write-Host "x86-64-v3 C++ and Rust compile targets verified."
+          Write-Host "CMake cache verification passed."
+          Write-Host "C/C++ sccache launchers verified."
+          Write-Host "x86-64-v3 CPU target verified."
+
+          # --------------------------------------------------------
+          # Prepare runtime stage.
+          # Prefer CMake install output.
+          # If upstream's install target did not populate the prefix,
+          # copy the actual deployed runtime directory.
+          # --------------------------------------------------------
+
+          $browser = "C:\lb\stage\bin\ladybird.exe"
+
+          if (-not (Test-Path $browser)) {
+            $buildBin = "$buildDir\bin"
+
+            if (-not (Test-Path "$buildBin\ladybird.exe")) {
+              throw "ladybird.exe missing from both install prefix and build output."
+            }
+
+            New-Item -ItemType Directory -Force -Path "C:\lb\stage\bin" | Out-Null
+
+            Copy-Item "$buildBin\*" "C:\lb\stage\bin" -Recurse -Force
+
+            Write-Host "Runtime copied from actual build output."
+          }
+
+          if (-not (Test-Path $browser)) {
+            throw "Unable to prepare staged ladybird.exe."
+          }
+
+          Write-Host "Staged browser: $browser"
+
+
+      # ==========================================================
+      # 10. Prepare lb-win style runtime package
+      # ==========================================================
+
+      - name: Prepare Ladybird runtime package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $stage = "C:\lb\stage"
+          $build = "C:\lb\src\Build"
+          $bin = "$stage\bin"
+          $browser = "$bin\ladybird.exe"
+
+          if (-not (Test-Path $browser)) {
+            throw "ladybird.exe missing from runtime stage."
+          }
+
+          New-Item -ItemType Directory -Force -Path $bin | Out-Null
+
+          # --------------------------------------------------------
+          # 1. Verify CMake install manifest
+          # --------------------------------------------------------
+
+          $manifests = @(
+            Get-ChildItem $build -Filter install_manifest.txt -File -Recurse `
+              -ErrorAction SilentlyContinue
+          )
+
+          $manifest = $null
+
+          foreach ($candidate in $manifests) {
+            $content = Get-Content $candidate.FullName -Raw
+
+            if ($content -match '(?i)C:\\lb\\stage|C:/lb/stage') {
+              $manifest = $candidate
+              break
+            }
+          }
+
+          if (-not $manifest) {
+            throw "CMake install manifest for C:\lb\stage was not found."
+          }
+
+          $stageRoot = [System.IO.Path]::GetFullPath($stage).TrimEnd('\') + '\'
+
+          $manifestFiles = @(
+            Get-Content $manifest.FullName |
+              Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+          )
+
+          foreach ($entry in $manifestFiles) {
+            $full = [System.IO.Path]::GetFullPath($entry.Trim())
+
+            if (-not $full.StartsWith(
+              $stageRoot,
+              [System.StringComparison]::OrdinalIgnoreCase
+            )) {
+              throw "Install manifest contains an external path: $full"
+            }
+
+            if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+              throw "Installed file missing: $full"
+            }
+          }
+
+          Write-Host "Install manifest verified: $($manifestFiles.Count) files."
+
+          # --------------------------------------------------------
+          # 2. Remove development-only files
+          # --------------------------------------------------------
+
+          if (Test-Path "$stage\include") {
+            Remove-Item "$stage\include" -Recurse -Force
+            Write-Host "Removed development include directory."
+          }
+
+          foreach ($directoryName in @("Ladybird", "Lagom")) {
+            $directory = Join-Path "$stage\share" $directoryName
+
+            if (Test-Path $directory) {
+              Get-ChildItem $directory -Filter "*.cmake" -File -Recurse |
+                Remove-Item -Force
+            }
+          }
+
+          $developmentExtensions = @(
+            ".c", ".cc", ".cpp", ".cxx",
+            ".h", ".hh", ".hpp", ".hxx",
+            ".rs", ".obj", ".lib", ".exp",
+            ".ilk", ".idb", ".pch", ".pdb"
+          )
+
+          $developmentNames = @(
+            "BUILD-INFO.txt",
+            "Start-Ladybird.cmd"
+          )
+
+          Get-ChildItem $stage -File -Recurse |
+            Where-Object {
+              $developmentExtensions -contains $_.Extension.ToLowerInvariant() -or
+              $developmentNames -contains $_.Name
+            } |
+            Remove-Item -Force
+
+          # --------------------------------------------------------
+          # 3. Move helper executables from libexec to bin
+          # --------------------------------------------------------
+
+          $libexec = "$stage\libexec"
+
+          if (Test-Path $libexec) {
+            $helperExecutables = @(
+              Get-ChildItem $libexec -Filter "*.exe" -File -Recurse
+            )
+
+            foreach ($helper in $helperExecutables) {
+              $destination = Join-Path $bin $helper.Name
+
+              if (Test-Path $destination) {
+                $sourceHash = (Get-FileHash $helper.FullName -Algorithm SHA256).Hash
+                $targetHash = (Get-FileHash $destination -Algorithm SHA256).Hash
+
+                if ($sourceHash -ne $targetHash) {
+                  throw "Different helper executable already exists: $($helper.Name)"
+                }
+
+                Remove-Item $helper.FullName -Force
+              }
+              else {
+                Move-Item -LiteralPath $helper.FullName -Destination $destination
+              }
+
+              Write-Host "Helper executable: $($helper.Name)"
+            }
+
+            Remove-Item $libexec -Recurse -Force
+          }
+
+          if (-not (Test-Path "$bin\ladybird.exe")) {
+            throw "Main Ladybird executable is missing."
+          }
+
+          # The driver is part of the expected Windows runtime package.
+          if (-not (Test-Path "$bin\ladybird-driver.exe")) {
+            throw "Required ladybird-driver.exe is missing from the package."
+          }
+
+          # --------------------------------------------------------
+          # 4. Discover Qt plugin directories
+          # --------------------------------------------------------
+
+          $pluginDirectoryNames = @(
+            "platforms",
+            "imageformats",
+            "position",
+            "styles",
+            "tls",
+            "sqldrivers",
+            "networkinformation",
+            "iconengines",
+            "printsupport",
+            "generic",
+            "multimedia",
+            "webview"
+          )
+
+          Write-Host "Qt plugin directories are preserved."
+          Write-Host "Common DLL dependencies will be placed in bin."
+
+          # --------------------------------------------------------
+          # 5. Copy vcpkg runtime DLLs into bin
+          # --------------------------------------------------------
+
+          function Copy-DllToBin {
+            param(
+              [string]$Source,
+              [string]$Destination
+            )
+
+            if (-not (Test-Path $Source -PathType Leaf)) {
+              throw "DLL source file missing: $Source"
+            }
+
+            if (Test-Path $Destination -PathType Leaf) {
+              $sourceHash = (Get-FileHash $Source -Algorithm SHA256).Hash
+              $targetHash = (Get-FileHash $Destination -Algorithm SHA256).Hash
+
+              if ($sourceHash -ne $targetHash) {
+                throw "Conflicting DLL versions detected: $(Split-Path $Destination -Leaf)"
+              }
+
+              return
+            }
+
+            Copy-Item -LiteralPath $Source -Destination $Destination
+
+            $sourceHash = (Get-FileHash $Source -Algorithm SHA256).Hash
+            $targetHash = (Get-FileHash $Destination -Algorithm SHA256).Hash
+
+            if ($sourceHash -ne $targetHash) {
+              throw "DLL copy verification failed: $Source"
+            }
+          }
+
+          $vcpkgBinDirectories = @(
+            Get-ChildItem $build -Directory -Filter "bin" -Recurse `
+              -ErrorAction SilentlyContinue |
+              Where-Object {
+                $_.FullName -match '(?i)vcpkg_installed[\\/]x64-windows[\\/]bin$'
+              }
+          )
+
+          foreach ($vcpkgBin in $vcpkgBinDirectories) {
+            Write-Host "Using vcpkg runtime directory: $($vcpkgBin.FullName)"
+
+            Get-ChildItem $vcpkgBin.FullName -Filter "*.dll" -File |
+              ForEach-Object {
+                Copy-DllToBin `
+                  -Source $_.FullName `
+                  -Destination (Join-Path $bin $_.Name)
+              }
+          }
+
+          # --------------------------------------------------------
+          # 6. Flatten duplicate runtime DLLs into bin
+          #
+          # Keep actual Qt plugin DLLs in their plugin directories.
+          # Move ordinary dependency DLLs to bin.
+          # Identical copies are removed after SHA256 verification.
+          # --------------------------------------------------------
+
+          $nestedDlls = @(
+            Get-ChildItem $bin -Filter "*.dll" -File -Recurse |
+              Where-Object {
+                $_.DirectoryName -ne $bin
+              }
+          )
+
+          foreach ($dllFile in $nestedDlls) {
+            $relativeDirectory = $dllFile.Directory.Name.ToLowerInvariant()
+            $isPluginDirectory = $pluginDirectoryNames -contains $relativeDirectory
+            $isQtPlugin = $isPluginDirectory -and
+              $dllFile.Name -match '(?i)^q.*\.dll$'
+
+            $destination = Join-Path $bin $dllFile.Name
+
+            if ($isQtPlugin) {
+              if (Test-Path $destination -PathType Leaf) {
+                $pluginHash = (Get-FileHash $dllFile.FullName -Algorithm SHA256).Hash
+                $rootHash = (Get-FileHash $destination -Algorithm SHA256).Hash
+
+                if ($pluginHash -ne $rootHash) {
+                  throw "Qt plugin conflicts with a bin DLL: $($dllFile.Name)"
+                }
+
+                Remove-Item $destination -Force
+              }
+
+              Write-Host "Keeping Qt plugin: $($dllFile.FullName)"
+              continue
+            }
+
+            if (Test-Path $destination -PathType Leaf) {
+              $sourceHash = (Get-FileHash $dllFile.FullName -Algorithm SHA256).Hash
+              $targetHash = (Get-FileHash $destination -Algorithm SHA256).Hash
+
+              if ($sourceHash -ne $targetHash) {
+                throw "Different DLL versions found in separate folders: $($dllFile.Name)"
+              }
+
+              Remove-Item $dllFile.FullName -Force
+              Write-Host "Removed identical DLL copy: $($dllFile.Name)"
+            }
+            else {
+              Move-Item -LiteralPath $dllFile.FullName -Destination $destination
+              Write-Host "Moved dependency to bin: $($dllFile.Name)"
+            }
+          }
+
+          # --------------------------------------------------------
+          # 7. Discover runtime dependency search locations
+          # --------------------------------------------------------
+
+          $searchRoots = @(
+            $build,
+            "C:\lb\src",
+            "C:\lb\tools",
+            "C:\Program Files\LLVM\bin",
+            $env:VCToolsRedistDir,
+            $env:VCToolsInstallDir
+          ) | Where-Object {
+            -not [string]::IsNullOrWhiteSpace($_) -and
+            (Test-Path $_ -PathType Container)
+          } | Select-Object -Unique
+
+          $pathDirectories = @(
+            $env:PATH -split ';' |
+              Where-Object {
+                -not [string]::IsNullOrWhiteSpace($_)
+              } |
+              ForEach-Object {
+                $_.Trim('"')
+              } |
+              Where-Object {
+                Test-Path $_ -PathType Container
+              }
+          ) | Select-Object -Unique
+
+          $systemDirectories = @(
+            "$env:SystemRoot\System32",
+            "$env:SystemRoot\SysWOW64",
+            "$env:SystemRoot"
+          )
+
+          $dumpbin = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+
+          if (-not $dumpbin) {
+            throw "dumpbin.exe is unavailable."
+          }
+
+          function Get-ImportedDlls {
+            param([string]$FilePath)
+
+            $output = & dumpbin.exe /nologo /dependents $FilePath 2>&1
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "dumpbin failed: $FilePath"
+            }
+
+            return @(
+              $output | ForEach-Object {
+                $line = "$_".Trim()
+
+                if ($line -match '^(?<dll>[A-Za-z0-9_.+-]+\.dll)$') {
+                  $Matches.dll
+                }
+              } | Select-Object -Unique
+            )
+          }
+
+          function Find-DllInDirectories {
+            param(
+              [string]$Name,
+              [string[]]$Directories
+            )
+
+            foreach ($directory in $Directories) {
+              $candidate = Join-Path $directory $Name
+
+              if (Test-Path $candidate -PathType Leaf) {
+                return (Get-Item $candidate).FullName
+              }
+            }
+
+            return $null
+          }
+
+          function Find-DllRecursive {
+            param(
+              [string]$Name,
+              [string[]]$Roots
+            )
+
+            foreach ($root in $Roots) {
+              if (-not (Test-Path $root -PathType Container)) {
+                continue
+              }
+
+              $found = Get-ChildItem $root `
+                -Filter $Name `
+                -File `
+                -Recurse `
+                -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+
+              if ($found) {
+                return $found.FullName
+              }
+            }
+
+            return $null
+          }
+
+          # --------------------------------------------------------
+          # 8. Resolve all imported DLLs into bin
+          #
+          # This includes dependencies imported by Qt plugins.
+          # The Windows application directory is bin.
+          # --------------------------------------------------------
+
+          for ($pass = 1; $pass -le 8; $pass++) {
+            Write-Host "Dependency resolution pass $pass"
+
+            $changed = $false
+
+            $peFiles = @(
+              Get-ChildItem $stage -File -Recurse |
+                Where-Object {
+                  $_.Extension -match '(?i)^\.(exe|dll)$'
+                }
+            )
+
+            foreach ($pe in $peFiles) {
+              foreach ($dll in (Get-ImportedDlls $pe.FullName)) {
+                if ($dll -match '^(?i:api-ms-win-|ext-ms-win-)') {
+                  continue
+                }
+
+                $rootDll = Join-Path $bin $dll
+
+                if (Test-Path $rootDll -PathType Leaf) {
+                  continue
+                }
+
+                $localDll = Join-Path $pe.DirectoryName $dll
+
+                if (Test-Path $localDll -PathType Leaf) {
+                  $localHash = (Get-FileHash $localDll -Algorithm SHA256).Hash
+
+                  Copy-DllToBin `
+                    -Source $localDll `
+                    -Destination $rootDll
+
+                  if (Test-Path $localDll) {
+                    $rootHash = (Get-FileHash $rootDll -Algorithm SHA256).Hash
+
+                    if ($localHash -eq $rootHash) {
+                      Remove-Item $localDll -Force
+                    }
+                  }
+
+                  $changed = $true
+                  continue
+                }
+
+                if (Find-DllInDirectories $dll $systemDirectories) {
+                  continue
+                }
+
+                $source = Find-DllRecursive $dll $searchRoots
+
+                if (-not $source) {
+                  $source = Find-DllInDirectories $dll $pathDirectories
+                }
+
+                if (-not $source) {
+                  throw "Unable to locate runtime dependency: $dll (required by $($pe.FullName))"
+                }
+
+                Copy-DllToBin `
+                  -Source $source `
+                  -Destination $rootDll
+
+                Write-Host "Resolved dependency into bin: $dll"
+                $changed = $true
+              }
+            }
+
+            if (-not $changed) {
+              break
+            }
+          }
+
+          # --------------------------------------------------------
+          # 9. Remove identical DLL copies from non-plugin folders
+          # --------------------------------------------------------
+
+          $remainingNestedDlls = @(
+            Get-ChildItem $bin -Filter "*.dll" -File -Recurse |
+              Where-Object {
+                $_.DirectoryName -ne $bin
+              }
+          )
+
+          foreach ($dllFile in $remainingNestedDlls) {
+            $relativeDirectory = $dllFile.Directory.Name.ToLowerInvariant()
+            $isPluginDirectory = $pluginDirectoryNames -contains $relativeDirectory
+            $isQtPlugin = $isPluginDirectory -and
+              $dllFile.Name -match '(?i)^q.*\.dll$'
+
+            if ($isQtPlugin) {
+              continue
+            }
+
+            $rootDll = Join-Path $bin $dllFile.Name
+
+            if (Test-Path $rootDll -PathType Leaf) {
+              $sourceHash = (Get-FileHash $dllFile.FullName -Algorithm SHA256).Hash
+              $targetHash = (Get-FileHash $rootDll -Algorithm SHA256).Hash
+
+              if ($sourceHash -ne $targetHash) {
+                throw "Conflicting nested DLL remains: $($dllFile.FullName)"
+              }
+
+              Remove-Item $dllFile.FullName -Force
+            }
+          }
+
+          # --------------------------------------------------------
+          # 10. Final dependency audit
+          # --------------------------------------------------------
+
+          $missing = @()
+
+          $peFiles = @(
+            Get-ChildItem $stage -File -Recurse |
+              Where-Object {
+                $_.Extension -match '(?i)^\.(exe|dll)$'
+              }
+          )
+
+          foreach ($pe in $peFiles) {
+            foreach ($dll in (Get-ImportedDlls $pe.FullName)) {
+              if ($dll -match '^(?i:api-ms-win-|ext-ms-win-)') {
+                continue
+              }
+
+              $rootDll = Join-Path $bin $dll
+              $localDll = Join-Path $pe.DirectoryName $dll
+
+              if (Test-Path $rootDll -PathType Leaf) {
+                continue
+              }
+
+              if (Test-Path $localDll -PathType Leaf) {
+                continue
+              }
+
+              if (Find-DllInDirectories $dll $systemDirectories) {
+                continue
+              }
+
+              $missing += "$($pe.FullName) -> $dll"
+            }
+          }
+
+          if ($missing.Count -gt 0) {
+            Write-Host "Missing runtime dependencies:"
+
+            $missing | ForEach-Object {
+              Write-Host $_
+            }
+
+            throw "Runtime dependency audit failed."
+          }
+
+          # --------------------------------------------------------
+          # 11. Verify lb-win style directory layout
+          # --------------------------------------------------------
+
+          if (-not (Test-Path "$bin\ladybird.exe")) {
+            throw "Main browser executable missing."
+          }
+
+          if (-not (Test-Path "$bin\ladybird-driver.exe")) {
+            throw "Required ladybird-driver.exe missing."
+          }
+
+          if (-not (Test-Path "$stage\share")) {
+            throw "Runtime share directory missing."
+          }
+
+          if (Test-Path "$stage\include") {
+            throw "Development include directory remains."
+          }
+
+          if (Test-Path "$stage\libexec") {
+            throw "libexec directory should have been moved into bin."
+          }
+
+          $remainingCmake = @(
+            Get-ChildItem "$stage\share\Ladybird","$stage\share\Lagom" `
+              -Filter "*.cmake" -File -Recurse `
+              -ErrorAction SilentlyContinue
+          )
+
+          if ($remainingCmake.Count -gt 0) {
+            throw "CMake development metadata remains in runtime package."
+          }
+
+          $badFiles = @(
+            Get-ChildItem $stage -File -Recurse |
+              Where-Object {
+                $developmentExtensions -contains $_.Extension.ToLowerInvariant() -or
+                $developmentNames -contains $_.Name
+              }
+          )
+
+          if ($badFiles.Count -gt 0) {
+            $badFiles | ForEach-Object {
+              Write-Host "Unexpected development file: $($_.FullName)"
+            }
+
+            throw "Development files remain in runtime package."
+          }
+
+          $finalFiles = @(Get-ChildItem $stage -File -Recurse)
+          $finalDlls = @(Get-ChildItem $bin -Filter "*.dll" -File)
+          $finalPlugins = @(
+            Get-ChildItem $bin -Filter "*.dll" -File -Recurse |
+              Where-Object {
+                $_.DirectoryName -ne $bin
+              }
+          )
+
+          Write-Host "Final runtime file count: $($finalFiles.Count)"
+          Write-Host "DLLs in bin root: $($finalDlls.Count)"
+          Write-Host "Qt plugin DLLs in plugin folders: $($finalPlugins.Count)"
+          Write-Host "Runtime dependency audit passed."
+          Write-Host "lb-win style runtime packaging completed."
+
+                    # Remove empty runtime directories
+          foreach ($directory in @(
+              "$stage\lib",
+              "$stage\share\Ladybird"
+          )) {
+              if (Test-Path $directory -PathType Container) {
+                  $items = @(Get-ChildItem $directory -Force)
+
+                  if ($items.Count -eq 0) {
+                      Remove-Item $directory -Force
+                      Write-Host "Removed empty directory: $directory"
+                  }
+              }
+          }
+      # ==========================================================
+      # 11. Browser startup smoke test
+      # ==========================================================
+
+      - name: Browser startup smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $browser = "C:\lb\stage\bin\ladybird.exe"
+          $workingDirectory = "C:\lb\stage\bin"
+
+          $stdout = "C:\lb\tmp\ladybird-stdout.log"
+          $stderr = "C:\lb\tmp\ladybird-stderr.log"
+
+          if (-not (Test-Path $browser)) {
+            throw "Staged browser executable missing."
+          }
+
+          Remove-Item $stdout, $stderr `
+            -Force `
+            -ErrorAction SilentlyContinue
+
+          $env:LADYBIRD_ATTACH_CONSOLE = "1"
+
+          $process = Start-Process `
+            -FilePath $browser `
+            -WorkingDirectory $workingDirectory `
+            -PassThru `
+            -RedirectStandardOutput $stdout `
+            -RedirectStandardError $stderr
+
+          $rootPid = $process.Id
+
+          try {
+            Start-Sleep -Seconds 10
+            $process.Refresh()
+
+            $output = ""
+
+            if (Test-Path $stdout) {
+              $output += Get-Content $stdout -Raw
+            }
+
+            if (Test-Path $stderr) {
+              $output += Get-Content $stderr -Raw
+            }
+
+            if (
+              $output -match "Failed to connect to RequestServer|Failed to receive message_id"
+            ) {
+              Write-Host $output
+              throw "RequestServer/IPC startup failure."
+            }
+
+            if ($process.HasExited -and $process.ExitCode -ne 0) {
+              Write-Host $output
+              throw "Browser exited with code $($process.ExitCode)."
+            }
+
+            if ($process.HasExited) {
+              Write-Host $output
+              throw "Browser exited before the startup check completed."
+            }
+
+            Write-Host "Browser process remained alive for 10 seconds."
+          }
+          finally {
+            $processIds = [System.Collections.Generic.HashSet[int]]::new()
+            [void]$processIds.Add([int]$rootPid)
+
+            for ($pass = 1; $pass -le 10; $pass++) {
+              $changed = $false
+
+              $children = Get-CimInstance Win32_Process `
+                -ErrorAction SilentlyContinue
+
+              foreach ($child in $children) {
+                $parentId = [int]$child.ParentProcessId
+                $childId = [int]$child.ProcessId
+
+                if (
+                  $processIds.Contains($parentId) -and
+                  -not $processIds.Contains($childId)
+                ) {
+                  [void]$processIds.Add($childId)
+                  $changed = $true
+                }
+              }
+
+              if (-not $changed) {
+                break
+              }
+            }
+
+            foreach ($id in ($processIds | Sort-Object -Descending)) {
+              Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+      # ==========================================================
+      # 12. Create Portable ZIP
+      # ==========================================================
+
+      - name: Create Portable ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $stage = "C:\lb\stage"
+          $dist = "C:\lb\dist"
+          $zip = "$dist\Ladybird Windows Portable.zip"
+
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+          Remove-Item $zip -Force -ErrorAction SilentlyContinue
+
+          Compress-Archive `
+            -Path "$stage\*" `
+            -DestinationPath $zip `
+            -CompressionLevel Optimal
+
+          if (-not (Test-Path $zip)) {
+            throw "Portable ZIP creation failed."
+          }
+
+          if ((Get-Item $zip).Length -le 0) {
+            throw "Portable ZIP is empty."
+          }
+
+          Write-Host "Portable ZIP created."
+          Write-Host "Size: $((Get-Item $zip).Length) bytes"
+
+      # ==========================================================
+      # 13. Create 64-bit Inno Setup installer
+      # ==========================================================
+
+      - name: Create 64-bit Inno Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $stage = "C:\lb\stage"
+          $dist = "C:\lb\dist"
+          $iss = "C:\lb\Ladybird.iss"
+          $iscc = "C:\lb\tools\InnoSetup\ISCC.exe"
+
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler missing: $iscc"
+          }
+
+          if (-not (Test-Path "$stage\bin\ladybird.exe")) {
+            throw "ladybird.exe missing from installer source."
+          }
+
+          $script = @'
+          #define MyAppName "Ladybird"
+          #define MyAppVersion "1.0.0"
+
+          [Setup]
+          AppId={{B1E2AFA5-7D65-4E4C-9C3A-7B7B6B7E1001}
+          AppName={#MyAppName}
+          AppVersion={#MyAppVersion}
+          AppVerName=Ladybird
+          UninstallDisplayName=Ladybird
+          AppPublisher=LadybirdBrowser
+          DefaultDirName={autopf}\Ladybird
+          DefaultGroupName=Ladybird
+          OutputDir=C:\lb\dist
+          OutputBaseFilename=Ladybird Windows Setup
+          ArchitecturesAllowed=x64
+          ArchitecturesInstallIn64BitMode=x64
+          PrivilegesRequired=admin
+          Compression=lzma2
+          SolidCompression=yes
+          UninstallDisplayIcon={app}\bin\ladybird.exe
+          WizardStyle=modern
+
+          [Tasks]
+          Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
+
+          [Files]
+          Source: "C:\lb\stage\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+          [Icons]
+          Name: "{autoprograms}\Ladybird"; Filename: "{app}\bin\ladybird.exe"
+          Name: "{autodesktop}\Ladybird"; Filename: "{app}\bin\ladybird.exe"; Tasks: desktopicon
+
+          [Run]
+          Filename: "{app}\bin\ladybird.exe"; Description: "Launch Ladybird"; Flags: postinstall nowait skipifsilent
+          '@
+
+          [System.IO.File]::WriteAllText(
+            $iss,
+            $script,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          Push-Location C:\lb
+
+          try {
+            & $iscc $iss
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Inno Setup compilation failed."
+            }
+          }
+          finally {
+            Pop-Location
+          }
+
+          $setup = "$dist\Ladybird Windows Setup.exe"
+
+          if (-not (Test-Path $setup)) {
+            throw "Setup EXE was not created."
+          }
+
+          if ((Get-Item $setup).Length -le 0) {
+            throw "Setup EXE is empty."
+          }
+
+          Write-Host "Installer created."
+          Write-Host "Size: $((Get-Item $setup).Length) bytes"
+
+      # ==========================================================
+      # 14. Verify final packages
+      # ==========================================================
+
+      - name: Verify final packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $dist = "C:\lb\dist"
+
+          $setup = "$dist\Ladybird Windows Setup.exe"
+          $portable = "$dist\Ladybird Windows Portable.zip"
+
+          foreach ($file in @($setup, $portable)) {
+            if (-not (Test-Path $file)) {
+              throw "Package missing: $file"
+            }
+
+            if ((Get-Item $file).Length -le 0) {
+              throw "Package is empty: $file"
+            }
+
+            Write-Host "Verified: $file"
+            Write-Host "Size: $((Get-Item $file).Length) bytes"
+          }
+
+          $unexpectedFiles = @(
+            Get-ChildItem $dist -File |
+              Where-Object {
+                $_.Name -notin @(
+                  "Ladybird Windows Setup.exe",
+                  "Ladybird Windows Portable.zip"
+                )
+              }
+          )
+
+          if ($unexpectedFiles.Count -gt 0) {
+            $unexpectedFiles | ForEach-Object {
+              Write-Host "Unexpected output: $($_.FullName)"
+            }
+
+            throw "Unexpected files found in distribution directory."
+          }
+
+          Write-Host "Both final packages verified."
+
+      # ==========================================================
+      # 15. Compiler cache statistics
+      # ==========================================================
+
+      - name: Show compiler cache statistics
+        if: always()
+        shell: pwsh
+        run: |
+          $sccache = "C:\lb\tools\sccache\sccache.exe"
+
+          if (Test-Path $sccache) {
+            try {
+              & $sccache --show-stats
+            }
+            catch {
+              Write-Warning "sccache statistics unavailable."
+            }
+
+            try {
+              & $sccache --stop-server
+            }
+            catch {
+              Write-Warning "sccache server was not running."
+            }
+          }
+
+          exit 0
+
+      # ==========================================================
+      # 16. Prepare artifact upload
+      # ==========================================================
+
+      - name: Prepare GitHub artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $upload = "$env:GITHUB_WORKSPACE\dist"
+
+          if (Test-Path $upload) {
+            Remove-Item $upload -Recurse -Force
+          }
+
+          New-Item -ItemType Directory -Force -Path $upload | Out-Null
+
+          Copy-Item `
+            "C:\lb\dist\Ladybird Windows Setup.exe" `
+            $upload
+
+          Copy-Item `
+            "C:\lb\dist\Ladybird Windows Portable.zip" `
+            $upload
+
+          $files = @(Get-ChildItem $upload -File)
+
+          if ($files.Count -ne 2) {
+            throw "Artifact directory must contain exactly two package files."
+          }
+
+          Write-Host "Artifact upload directory prepared."
+
+          $files | ForEach-Object {
+            Write-Host $_.Name
+          }
+
+      # ==========================================================
+      # 17. Upload artifacts
+      # ==========================================================
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ladybird-Windows-x64-Performance-${{ inputs.optimization }}
+          path: |
+            dist/Ladybird Windows Setup.exe
+            dist/Ladybird Windows Portable.zip
+          if-no-files-found: error
+          retention-days: 14
+
+) {
+            throw "Unable to resolve the latest official vcpkg master commit."
+          }
+          $vcpkgBaseline = $Matches[1]
+
+          $manifestPath = "C:\\lb\\src\\vcpkg.json"
+          if (-not (Test-Path $manifestPath -PathType Leaf)) {
+            throw "Upstream vcpkg.json manifest is missing."
+          }
+
+          $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json -AsHashtable
+          if (-not $manifest.ContainsKey("dependencies") -or
+              -not $manifest.ContainsKey("builtin-baseline")) {
+            throw "Unexpected vcpkg manifest structure; refusing unsafe latest-version rewrite."
+          }
+
+          $manifest["builtin-baseline"] = $vcpkgBaseline
+          if ($manifest.ContainsKey("overrides")) {
+            $manifest.Remove("overrides")
+          }
+
+          $manifestJson = ConvertTo-Json -InputObject $manifest -Depth 100
+          [System.IO.File]::WriteAllText(
+            $manifestPath,
+            $manifestJson,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          $verifyManifest = Get-Content $manifestPath -Raw | ConvertFrom-Json -AsHashtable
+          if ($verifyManifest["builtin-baseline"] -ne $vcpkgBaseline -or
+              $verifyManifest.ContainsKey("overrides")) {
+            throw "Latest vcpkg baseline or override removal verification failed."
+          }
+
           $vcpkgFiles = @(
             "C:\lb\src\vcpkg.json",
             "C:\lb\src\vcpkg-configuration.json"
