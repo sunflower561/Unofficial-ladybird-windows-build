@@ -751,10 +751,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: C:\lb\cache\vcpkg
-          key: ladybird-vcpkg-${{ runner.os }}-x64-baseline-${{ steps.tools.outputs.llvm_version }}-${{ steps.upstream.outputs.vcpkg_hash }}
+          key: ladybird-vcpkg-${{ runner.os }}-x64-generic-${{ steps.tools.outputs.llvm_version }}-${{ steps.upstream.outputs.vcpkg_hash }}
           restore-keys: |
-            ladybird-vcpkg-${{ runner.os }}-x64-baseline-${{ steps.tools.outputs.llvm_version }}-
-            ladybird-vcpkg-${{ runner.os }}-x64-baseline-
+            ladybird-vcpkg-${{ runner.os }}-x64-generic-${{ steps.tools.outputs.llvm_version }}-
+            ladybird-vcpkg-${{ runner.os }}-x64-generic-
 
       - name: Restore Cargo cache
         uses: actions/cache@v4
@@ -768,10 +768,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: C:\lb\cache\sccache
-          key: ladybird-sccache-${{ runner.os }}-x64-baseline-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}-${{ steps.upstream.outputs.short }}
+          key: ladybird-sccache-${{ runner.os }}-x64-generic-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}-${{ steps.upstream.outputs.short }}
           restore-keys: |
-            ladybird-sccache-${{ runner.os }}-x64-baseline-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}-
-            ladybird-sccache-${{ runner.os }}-x64-baseline-
+            ladybird-sccache-${{ runner.os }}-x64-generic-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}-
+            ladybird-sccache-${{ runner.os }}-x64-generic-
 
       # ==========================================================
       # 6.5. Connect vcpkg binary cache
@@ -1179,6 +1179,11 @@ jobs:
             throw "Host-specific or above-baseline CPU flags found in Ninja rules."
           }
 
+          if ($ninjaContent -notmatch '-march=x86-64') {
+            throw "Generic x86-64 compile target is missing from Ninja rules."
+          }
+
+          Write-Host "Generic x86-64 C++ compile target verified."
           Write-Host "CMake cache verification passed."
           Write-Host "C/C++ sccache launchers verified."
           Write-Host "Generic x86-64 CPU baseline verified."
@@ -2788,10 +2793,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: C:\lb\cache\vcpkg
-          key: ladybird-vcpkg-${{ runner.os }}-x64-baseline-${{ steps.tools.outputs.llvm_version }}-${{ steps.upstream.outputs.vcpkg_hash }}
+          key: ladybird-vcpkg-${{ runner.os }}-x64-generic-${{ steps.tools.outputs.llvm_version }}-${{ steps.upstream.outputs.vcpkg_hash }}
           restore-keys: |
-            ladybird-vcpkg-${{ runner.os }}-x64-baseline-${{ steps.tools.outputs.llvm_version }}-
-            ladybird-vcpkg-${{ runner.os }}-x64-baseline-
+            ladybird-vcpkg-${{ runner.os }}-x64-generic-${{ steps.tools.outputs.llvm_version }}-
+            ladybird-vcpkg-${{ runner.os }}-x64-generic-
 
       - name: Restore Cargo cache
         uses: actions/cache@v4
@@ -2805,10 +2810,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: C:\lb\cache\sccache
-          key: ladybird-sccache-${{ runner.os }}-x64-baseline-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}-${{ steps.upstream.outputs.short }}
+          key: ladybird-sccache-${{ runner.os }}-x64-generic-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}-${{ steps.upstream.outputs.short }}
           restore-keys: |
-            ladybird-sccache-${{ runner.os }}-x64-baseline-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}-
-            ladybird-sccache-${{ runner.os }}-x64-baseline-
+            ladybird-sccache-${{ runner.os }}-x64-generic-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}-
+            ladybird-sccache-${{ runner.os }}-x64-generic-
 
       # ==========================================================
       # 6.5. Connect vcpkg binary cache
