@@ -882,7 +882,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: C:\lb\cache\sccache
-          key: ladybird-sccache-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}
+          key: ladybird-sccache-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             ladybird-sccache-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}-
             ladybird-sccache-${{ runner.os }}-x64-v3-
@@ -1446,6 +1446,33 @@ jobs:
             document.querySelector("#summary").textContent="DOM nodes: "+grid.children.length+"; numeric workload: "+total.toFixed(3);
             const ctx=document.querySelector("#canvas").getContext("2d");
             for(let i=0;i<100;i++){ctx.fillStyle="hsl("+i*3.6+" 70% 50%)";ctx.fillRect(i*3,0,3,80);}
+            let tick=0;
+            grid.addEventListener("pointermove",event=>{document.querySelector("#summary").textContent="Pointer workload "+event.clientX+","+event.clientY+" / frame "+tick;});
+            grid.addEventListener("click",event=>{const card=event.target.closest(".card");if(card)card.classList.toggle("selected");});
+            document.addEventListener("keydown",event=>{document.body.dataset.lastKey=event.key;});
+            function exerciseBrowser(){
+              const batch=document.createDocumentFragment();
+              for(let i=0;i<8;i++){
+                const card=document.createElement("article");
+                card.className="card";
+                card.innerHTML="<strong>Dynamic "+tick+"-"+i+"</strong><p>Repeated DOM insertion, style calculation and layout.</p>";
+                batch.append(card);
+              }
+              grid.append(batch);
+              while(grid.children.length>240) grid.firstElementChild.remove();
+              document.body.style.backgroundColor="hsl("+(tick%360)+" 18% 96%)";
+              let score=0;
+              for(let i=0;i<2500;i++) score+=Math.sin(i+tick)*Math.cos(i/3);
+              document.querySelector("#summary").textContent="Frame "+tick+"; nodes "+grid.children.length+"; score "+score.toFixed(2);
+              ctx.clearRect(0,0,320,80);
+              for(let i=0;i<100;i++){
+                ctx.fillStyle="hsl("+((i*3.6+tick)%360)+" 70% 50%)";
+                ctx.fillRect(i*3,Math.abs(Math.sin((i+tick)/9))*55,3,25);
+              }
+              window.scrollTo(0,(tick*19)%Math.max(1,document.body.scrollHeight-innerHeight));
+              tick++;
+            }
+            setInterval(exerciseBrowser,50);
           </script></body></html>
           '@
 
@@ -1460,7 +1487,7 @@ jobs:
           $process = Start-Process -FilePath $browser -ArgumentList @($trainingUrl) -WorkingDirectory "C:\lb\stage\bin" -PassThru
 
           try {
-            Start-Sleep -Seconds 35
+            Start-Sleep -Seconds 90
             $process.Refresh()
             if ($process.HasExited) {
               throw "Instrumented Ladybird exited before the training workload completed."
@@ -1518,6 +1545,9 @@ jobs:
           $profileInfo = & $llvmProfdata show --topn=1 $profileData 2>&1
           if ($LASTEXITCODE -ne 0 -or -not $profileInfo) {
             throw "Merged PGO profile failed validation."
+          }
+          if ((Get-Item $profileData).Length -lt 4096) {
+            throw "Merged PGO profile is unexpectedly small; training coverage is insufficient."
           }
 
           Write-Host "Merged PGO profile: $profileData"
@@ -2539,15 +2569,15 @@ jobs:
           }
 
           # Inspect the portable archive itself, not only its ZIP file size.
-          $archiveCheck = "C:\\lb\\tmp\\portable-archive-check"
+          $archiveCheck = "C:\lb\tmp\portable-archive-check"
           if (Test-Path $archiveCheck) {
             Remove-Item $archiveCheck -Recurse -Force
           }
           Expand-Archive -LiteralPath $portable -DestinationPath $archiveCheck -Force
 
           foreach ($required in @(
-            "bin\\ladybird.exe",
-            "bin\\ladybird-driver.exe"
+            "bin\ladybird.exe",
+            "bin\ladybird-driver.exe"
           )) {
             if (-not (Test-Path (Join-Path $archiveCheck $required) -PathType Leaf)) {
               throw "Portable ZIP is missing required runtime file: $required"
