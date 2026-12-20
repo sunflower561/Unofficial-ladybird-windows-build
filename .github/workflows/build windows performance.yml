@@ -49,6 +49,38 @@ jobs:
 
     steps:
       # ==========================================================
+      - name: Install latest vcpkg tool at resolved baseline
+        id: vcpkg
+        shell: pwsh
+        env:
+          VCPKG_BASELINE: ${{ steps.upstream.outputs.vcpkg_baseline }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = "C:\lb\tools\vcpkg"
+          if (Test-Path $root) { Remove-Item $root -Recurse -Force }
+          git init $root
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg git init failed." }
+          git -C $root remote add origin https://github.com/microsoft/vcpkg.git
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg remote setup failed." }
+          git -C $root fetch --depth=1 origin $env:VCPKG_BASELINE
+          if ($LASTEXITCODE -ne 0) { throw "Latest vcpkg checkout failed." }
+          git -C $root checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg checkout failed." }
+          $commit = (git -C $root rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $commit -ne $env:VCPKG_BASELINE) { throw "vcpkg tool and registry baseline do not match." }
+          & "$root\bootstrap-vcpkg.bat" -disableMetrics
+          if ($LASTEXITCODE -ne 0) { throw "Latest vcpkg bootstrap failed." }
+          if (-not (Test-Path "$root\vcpkg.exe" -PathType Leaf)) { throw "vcpkg.exe missing after bootstrap." }
+          $version = (& "$root\vcpkg.exe" version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($version)) { throw "Unable to verify vcpkg version." }
+          "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
+          "$root" >> $env:GITHUB_PATH
+          "vcpkg_commit=$commit" >> $env:GITHUB_OUTPUT
+          Write-Host "Installed vcpkg commit: $commit"
+          Write-Host $version
+
+      # ==========================================================
+      # 5. Verify tools
       # 1. Initialize short paths
       # ==========================================================
 
@@ -161,6 +193,27 @@ jobs:
           }
 
           $short = $sha.Substring(0, 12)
+
+          # Performance-only: resolve the newest official vcpkg registry baseline.
+          $vcpkgRemote = git ls-remote https://github.com/microsoft/vcpkg.git refs/heads/master
+          if ($LASTEXITCODE -ne 0) { throw "Unable to query latest vcpkg master." }
+          $vcpkgBaseline = (($vcpkgRemote -split "\s+")[0]).Trim()
+          if ($vcpkgBaseline -notmatch "^[0-9a-f]{40}$") { throw "Invalid latest vcpkg baseline SHA." }
+
+          $manifestPath = "C:\lb\src\vcpkg.json"
+          if (-not (Test-Path $manifestPath -PathType Leaf)) { throw "Upstream vcpkg.json is missing." }
+          $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json -AsHashtable
+          if (-not $manifest.ContainsKey("dependencies")) { throw "Unexpected vcpkg manifest structure." }
+          $manifest["builtin-baseline"] = $vcpkgBaseline
+          if ($manifest.ContainsKey("overrides")) { [void]$manifest.Remove("overrides") }
+          $manifestJson = ConvertTo-Json -InputObject $manifest -Depth 100
+          [System.IO.File]::WriteAllText($manifestPath, $manifestJson, [System.Text.UTF8Encoding]::new($false))
+          $verifyManifest = Get-Content $manifestPath -Raw | ConvertFrom-Json -AsHashtable
+          if ($verifyManifest["builtin-baseline"] -ne $vcpkgBaseline -or $verifyManifest.ContainsKey("overrides")) {
+            throw "Latest vcpkg baseline verification failed."
+          }
+          Write-Host "Latest vcpkg baseline: $vcpkgBaseline"
+          Write-Host "Upstream version overrides removed for this performance-only latest-dependency experiment."
 
           $vcpkgFiles = @(
             "C:\lb\src\vcpkg.json",
@@ -725,6 +778,7 @@ jobs:
             "sccache.exe",
             "nasm.exe",
             "pkgconf.exe"
+            "vcpkg.exe"
           )) {
             if (-not (Get-Command $command -ErrorAction SilentlyContinue)) {
               throw "Required command missing: $command"
@@ -755,9 +809,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: C:\lb\cache\vcpkg
-          key: ladybird-vcpkg-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-${{ steps.upstream.outputs.vcpkg_hash }}
-          restore-keys: |
-            ladybird-vcpkg-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-
+          key: ladybird-vcpkg-latest-${{ runner.os }}-x64-v3-${{ steps.vcpkg.outputs.vcpkg_commit }}-${{ steps.upstream.outputs.vcpkg_hash }}-${{ steps.tools.outputs.llvm_version }}
             ladybird-vcpkg-${{ runner.os }}-x64-v3-
 
       - name: Restore Cargo cache
