@@ -49,38 +49,6 @@ jobs:
 
     steps:
       # ==========================================================
-      - name: Install latest vcpkg tool at resolved baseline
-        id: vcpkg
-        shell: pwsh
-        env:
-          VCPKG_BASELINE: ${{ steps.upstream.outputs.vcpkg_baseline }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          $root = "C:\lb\tools\vcpkg"
-          if (Test-Path $root) { Remove-Item $root -Recurse -Force }
-          git init $root
-          if ($LASTEXITCODE -ne 0) { throw "vcpkg git init failed." }
-          git -C $root remote add origin https://github.com/microsoft/vcpkg.git
-          if ($LASTEXITCODE -ne 0) { throw "vcpkg remote setup failed." }
-          git -C $root fetch --depth=1 origin $env:VCPKG_BASELINE
-          if ($LASTEXITCODE -ne 0) { throw "Latest vcpkg checkout failed." }
-          git -C $root checkout --detach FETCH_HEAD
-          if ($LASTEXITCODE -ne 0) { throw "vcpkg checkout failed." }
-          $commit = (git -C $root rev-parse HEAD).Trim()
-          if ($LASTEXITCODE -ne 0 -or $commit -ne $env:VCPKG_BASELINE) { throw "vcpkg tool and registry baseline do not match." }
-          & "$root\bootstrap-vcpkg.bat" -disableMetrics
-          if ($LASTEXITCODE -ne 0) { throw "Latest vcpkg bootstrap failed." }
-          if (-not (Test-Path "$root\vcpkg.exe" -PathType Leaf)) { throw "vcpkg.exe missing after bootstrap." }
-          $version = (& "$root\vcpkg.exe" version | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($version)) { throw "Unable to verify vcpkg version." }
-          "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
-          "$root" >> $env:GITHUB_PATH
-          "vcpkg_commit=$commit" >> $env:GITHUB_OUTPUT
-          Write-Host "Installed vcpkg commit: $commit"
-          Write-Host $version
-
-      # ==========================================================
-      # 5. Verify tools
       # 1. Initialize short paths
       # ==========================================================
 
@@ -765,6 +733,36 @@ jobs:
       # 5. Verify tools
       # ==========================================================
 
+      - name: Install latest vcpkg tool at resolved baseline
+        id: vcpkg
+        shell: pwsh
+        env:
+          VCPKG_BASELINE: ${{ steps.upstream.outputs.vcpkg_baseline }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = "C:\lb\tools\vcpkg"
+          if (Test-Path $root) { Remove-Item $root -Recurse -Force }
+          git init $root
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg git init failed." }
+          git -C $root remote add origin https://github.com/microsoft/vcpkg.git
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg remote setup failed." }
+          git -C $root fetch --depth=1 origin $env:VCPKG_BASELINE
+          if ($LASTEXITCODE -ne 0) { throw "Latest vcpkg checkout failed." }
+          git -C $root checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg checkout failed." }
+          $commit = (git -C $root rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $commit -ne $env:VCPKG_BASELINE) { throw "vcpkg tool and registry baseline do not match." }
+          & "$root\bootstrap-vcpkg.bat" -disableMetrics
+          if ($LASTEXITCODE -ne 0) { throw "Latest vcpkg bootstrap failed." }
+          if (-not (Test-Path "$root\vcpkg.exe" -PathType Leaf)) { throw "vcpkg.exe missing after bootstrap." }
+          $version = (& "$root\vcpkg.exe" version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($version)) { throw "Unable to verify vcpkg version." }
+          "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
+          "$root" >> $env:GITHUB_PATH
+          "vcpkg_commit=$commit" >> $env:GITHUB_OUTPUT
+          Write-Host "Installed vcpkg commit: $commit"
+          Write-Host $version
+
       - name: Verify Windows build tools and short paths
         shell: pwsh
         run: |
@@ -777,8 +775,8 @@ jobs:
             "rc.exe",
             "sccache.exe",
             "nasm.exe",
-            "pkgconf.exe"
-            "vcpkg.exe"
+            "pkgconf.exe",
+            "vcpkg.exe",
           )) {
             if (-not (Get-Command $command -ErrorAction SilentlyContinue)) {
               throw "Required command missing: $command"
@@ -810,7 +808,6 @@ jobs:
         with:
           path: C:\lb\cache\vcpkg
           key: ladybird-vcpkg-latest-${{ runner.os }}-x64-v3-${{ steps.vcpkg.outputs.vcpkg_commit }}-${{ steps.upstream.outputs.vcpkg_hash }}-${{ steps.tools.outputs.llvm_version }}
-            ladybird-vcpkg-${{ runner.os }}-x64-v3-
 
       - name: Restore Cargo cache
         uses: actions/cache@v4
