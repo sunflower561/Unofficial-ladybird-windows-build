@@ -1,0 +1,156 @@
+name: Ladybird Windows PGO Toolchain Probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ladybird-windows-pgo-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Configure MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install latest stable LLVM x64 MSI
+        id: llvm
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $headers = @{ "User-Agent" = "Ladybird-Windows-PGO-Probe" }
+          $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/llvm/llvm-project/releases?per_page=100" -Headers $headers
+          $candidates = @(
+            $releases | Where-Object { -not $_.draft -and -not $_.prerelease } | ForEach-Object {
+              $asset = $_.assets | Where-Object { $_.name -match "^LLVM-\d+(\.\d+){2,3}-win64\.msi$" } | Select-Object -First 1
+              if ($asset -and $asset.digest -match "^sha256:[A-Fa-f0-9]{64}$") {
+                [pscustomobject]@{ Asset = $asset; Version = [version]([regex]::Match($asset.name, "\d+(?:\.\d+){2,3}").Value) }
+              }
+            }
+          )
+          $candidate = $candidates | Sort-Object Version -Descending | Select-Object -First 1
+          if (-not $candidate) { throw "No stable official LLVM Windows x64 MSI with SHA256 digest found." }
+          $msi = Join-Path $env:RUNNER_TEMP $candidate.Asset.name
+          Invoke-WebRequest -Uri $candidate.Asset.browser_download_url -OutFile $msi
+          $actual = (Get-FileHash $msi -Algorithm SHA256).Hash
+          if ($actual -ne $candidate.Asset.digest.Substring(7)) { throw "LLVM MSI SHA256 mismatch." }
+          $proc = Start-Process msiexec.exe -ArgumentList @("/i", $msi, "/qn", "/norestart") -Wait -PassThru
+          if ($proc.ExitCode -notin @(0,3010)) { throw "LLVM installation failed: $($proc.ExitCode)" }
+          $bin = "C:\Program Files\LLVM\bin"
+          if (!(Test-Path "$bin\clang-cl.exe") -or !(Test-Path "$bin\llvm-profdata.exe")) { throw "LLVM tools missing." }
+          "bin=$bin" >> $env:GITHUB_OUTPUT
+          "version=$($candidate.Version)" >> $env:GITHUB_OUTPUT
+          Write-Host "Installed official LLVM $($candidate.Version)"
+
+      - name: Install stable Rust MSVC target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Report LLVM versions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & "${{ steps.llvm.outputs.bin }}\clang-cl.exe" --version
+          & "${{ steps.llvm.outputs.bin }}\llvm-profdata.exe" --version
+          rustc --version --verbose
+          $clangMajor = (& "${{ steps.llvm.outputs.bin }}\clang-cl.exe" --version | Select-String "clang version ([0-9]+)" | ForEach-Object { $_.Matches[0].Groups[1].Value })
+          $rustLlvm = (rustc --version --verbose | Select-String "^LLVM version:" | ForEach-Object { ($_ -split ":")[1].Trim() })
+          if (-not $clangMajor -or -not $rustLlvm) { throw "Could not determine compiler LLVM versions." }
+          $rustMajor = ($rustLlvm -split "\.")[0]
+          Write-Host "clang LLVM major=$clangMajor; rustc LLVM=$rustLlvm"
+          if ($clangMajor -ne $rustMajor) { Write-Warning "LLVM major mismatch: separate profile formats may not be merge-compatible." }
+
+      - name: Test clang-cl profile generate and use
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = "${{ steps.llvm.outputs.bin }}"
+          $dir = Join-Path $env:RUNNER_TEMP "clang-pgo"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          @'
+          #include <cstdio>
+          int main() {
+            volatile int x = 0;
+            for (int i = 0; i < 20000; ++i) x += i % 11;
+            std::printf("clang profile test %d\n", x);
+            return 0;
+          }
+          '@ | Set-Content "$dir\main.cpp" -Encoding ascii
+          $env:LLVM_PROFILE_FILE = "$dir\clang-%p.profraw"
+          & "$bin\clang-cl.exe" /nologo /O2 "$dir\main.cpp" "/Fe:$dir\gen.exe" -fprofile-instr-generate
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl profile-generate link failed: $LASTEXITCODE" }
+          & "$dir\gen.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Instrumented C++ program failed." }
+          $raw = @(Get-ChildItem "$dir\*.profraw" -File)
+          if (!$raw.Count) { throw "No C++ raw profile emitted." }
+          & "$bin\llvm-profdata.exe" merge -failure-mode=all -o "$dir\profile.profdata" $raw.FullName
+          if ($LASTEXITCODE -ne 0) { throw "C++ profile merge failed." }
+          & "$bin\llvm-profdata.exe" show --summary "$dir\profile.profdata"
+          if ($LASTEXITCODE -ne 0) { throw "C++ profile validation failed." }
+          & "$bin\clang-cl.exe" /nologo /O2 "$dir\main.cpp" "/Fe:$dir\use.exe" "-fprofile-instr-use=$dir\profile.profdata"
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl profile-use failed." }
+          & "$dir\use.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Profile-use executable failed." }
+
+      - name: Test Rust MSVC profile generate and use
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = "${{ steps.llvm.outputs.bin }}"
+          $dir = Join-Path $env:RUNNER_TEMP "rust-pgo"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          @'
+          fn main() {
+            let mut x: u64 = 0;
+            for i in 0..20000 { x += (i % 11) as u64; }
+            println!("rust profile test {x}");
+          }
+          '@ | Set-Content "$dir\main.rs" -Encoding ascii
+          $env:LLVM_PROFILE_FILE = "$dir\rust-%p.profraw"
+          rustc --target x86_64-pc-windows-msvc -C opt-level=2 -C "profile-generate=$dir\gen-data" "$dir\main.rs" -o "$dir\gen.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Rust profile-generate compile/link failed." }
+          & "$dir\gen.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Instrumented Rust program failed." }
+          $raw = @(Get-ChildItem "$dir\*.profraw" -File -ErrorAction SilentlyContinue)
+          if (!$raw.Count) { throw "No Rust raw profile emitted; inspect rustc's profile output format." }
+          & "$bin\llvm-profdata.exe" merge -failure-mode=all -o "$dir\profile.profdata" $raw.FullName
+          if ($LASTEXITCODE -ne 0) { throw "Rust profile merge failed." }
+          & "$bin\llvm-profdata.exe" show --summary "$dir\profile.profdata"
+          if ($LASTEXITCODE -ne 0) { throw "Rust profile validation failed." }
+          rustc --target x86_64-pc-windows-msvc -C opt-level=2 -C "profile-use=$dir\profile.profdata" "$dir\main.rs" -o "$dir\use.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Rust profile-use compile/link failed." }
+          & "$dir\use.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Rust profile-use executable failed." }
+
+      - name: Merge C++ and Rust profiles together
+        if: success()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = "${{ steps.llvm.outputs.bin }}"
+          $profiles = @("$env:RUNNER_TEMP\clang-pgo\profile.profdata", "$env:RUNNER_TEMP\rust-pgo\profile.profdata")
+          foreach ($p in $profiles) { if (!(Test-Path $p)) { throw "Missing profile: $p" } }
+          & "$bin\llvm-profdata.exe" merge -failure-mode=all -o "$env:RUNNER_TEMP\combined.profdata" $profiles
+          if ($LASTEXITCODE -ne 0) { throw "Combined C++/Rust profile merge failed." }
+          & "$bin\llvm-profdata.exe" show --summary "$env:RUNNER_TEMP\combined.profdata"
+          if ($LASTEXITCODE -ne 0) { throw "Combined profile validation failed." }
+          Write-Host "Combined profile merge succeeded."
+
+      - name: Summarize
+        if: always()
+        shell: pwsh
+        run: |
+          @"
+          ## Windows PGO toolchain probe
+          LLVM release: ${{ steps.llvm.outputs.version }}
+          Runner: windows-2025 / MSVC x64
+          Review the preceding compiler/profile steps for individual pass/fail results.
+          "@ >> $env:GITHUB_STEP_SUMMARY
