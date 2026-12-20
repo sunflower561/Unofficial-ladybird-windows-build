@@ -173,15 +173,21 @@ jobs:
           $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json -AsHashtable
           if (-not $manifest.ContainsKey("dependencies")) { throw "Unexpected vcpkg manifest structure." }
           $manifest["builtin-baseline"] = $vcpkgBaseline
-          if ($manifest.ContainsKey("overrides")) { [void]$manifest.Remove("overrides") }
+          # Keep upstream overrides: Ladybird explicitly pins several ports for
+          # Qt/Harfbuzz/Meson compatibility. The latest baseline still updates
+          # all unpinned ports without discarding those known compatibility fixes.
           $manifestJson = ConvertTo-Json -InputObject $manifest -Depth 100
           [System.IO.File]::WriteAllText($manifestPath, $manifestJson, [System.Text.UTF8Encoding]::new($false))
           $verifyManifest = Get-Content $manifestPath -Raw | ConvertFrom-Json -AsHashtable
-          if ($verifyManifest["builtin-baseline"] -ne $vcpkgBaseline -or $verifyManifest.ContainsKey("overrides")) {
+          if ($verifyManifest["builtin-baseline"] -ne $vcpkgBaseline) {
             throw "Latest vcpkg baseline verification failed."
           }
+          if ($manifest.ContainsKey("overrides") -and
+              $verifyManifest["overrides"].Count -ne $manifest["overrides"].Count) {
+            throw "Upstream vcpkg compatibility overrides were not preserved."
+          }
           Write-Host "Latest vcpkg baseline: $vcpkgBaseline"
-          Write-Host "Upstream version overrides removed for this performance-only latest-dependency experiment."
+          Write-Host "Preserved $($verifyManifest["overrides"].Count) upstream compatibility overrides."
 
           $vcpkgFiles = @(
             "C:\lb\src\vcpkg.json",
