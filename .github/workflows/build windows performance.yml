@@ -2588,10 +2588,8 @@ jobs:
       - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Ladybird-Windows-x64-Performance-${{ inputs.optimization }}
-          path: |
-            dist/Ladybird Windows Setup.exe
-            dist/Ladybird Windows Portable.zip
+          name: "Ladybird-Windows-x64-Performance-${{ inputs.optimization }}"
+          path: dist/
           if-no-files-found: error
           retention-days: 14
 
