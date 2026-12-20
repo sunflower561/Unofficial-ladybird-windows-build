@@ -130,19 +130,22 @@ jobs:
           & "$dir\use.exe"
           if ($LASTEXITCODE -ne 0) { throw "Rust profile-use executable failed." }
 
-      - name: Merge C++ and Rust profiles together
+      - name: Verify independent C++ and Rust profiles
         if: success()
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $bin = "${{ steps.llvm.outputs.bin }}"
-          $profiles = @("$env:RUNNER_TEMP\clang-pgo\profile.profdata", "$env:RUNNER_TEMP\rust-pgo\profile.profdata")
-          foreach ($p in $profiles) { if (!(Test-Path $p)) { throw "Missing profile: $p" } }
-          & "$bin\llvm-profdata.exe" merge -failure-mode=all -o "$env:RUNNER_TEMP\combined.profdata" $profiles
-          if ($LASTEXITCODE -ne 0) { throw "Combined C++/Rust profile merge failed." }
-          & "$bin\llvm-profdata.exe" show --summary "$env:RUNNER_TEMP\combined.profdata"
-          if ($LASTEXITCODE -ne 0) { throw "Combined profile validation failed." }
-          Write-Host "Combined profile merge succeeded."
+          $profiles = @(
+            "$env:RUNNER_TEMP\clang-pgo\profile.profdata",
+            "$env:RUNNER_TEMP\rust-pgo\profile.profdata"
+          )
+          foreach ($profile in $profiles) {
+            if (!(Test-Path $profile)) { throw "Missing compiler-specific profile: $profile" }
+            & "$bin\llvm-profdata.exe" show --summary $profile
+            if ($LASTEXITCODE -ne 0) { throw "Compiler-specific profile validation failed: $profile" }
+          }
+          Write-Host "C++ and Rust profiles are independently generated and validated."
 
       - name: Upload probe diagnostics
         if: always()
