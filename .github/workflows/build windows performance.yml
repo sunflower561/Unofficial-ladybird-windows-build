@@ -1514,8 +1514,10 @@ jobs:
             if ($current -notmatch '(?i)-fprofile-instr-generate') {
               throw "Instrumented preset lost its expected PGO flag in $key."
             }
-            $updated = [regex]::Replace($current, '(?i)/clang:-fprofile-instr-generate', [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $profileFlag })
-            $updated = [regex]::Replace($updated, '(?i)-fprofile-instr-generate', $profileFlag)
+            $updated = $current.Replace("/clang:-fprofile-instr-generate", $profileFlag)
+            if ($updated -match '(?i)-fprofile-instr-generate') {
+              throw "Unable to replace all PGO instrumentation flags in $key."
+            }
             $windowsBase.cacheVariables[$key] = $updated
           }
 
