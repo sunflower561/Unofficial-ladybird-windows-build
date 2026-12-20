@@ -1,5 +1,5 @@
 name: Ladybird Windows x64 Performance Experiments
-run-name: Ladybird Windows x64 Performance Experiment
+run-name: Ladybird Windows x64 Performance (${{ inputs.optimization || 'manual' }})
 
 "on":
   workflow_dispatch:
@@ -10,7 +10,7 @@ run-name: Ladybird Windows x64 Performance Experiment
         default: "master"
         type: string
       optimization:
-        description: "Build configuration to compare"
+        description: "Optimization mode: baseline, ThinLTO, or instrumented PGO"
         required: true
         default: "thinlto"
         type: choice
