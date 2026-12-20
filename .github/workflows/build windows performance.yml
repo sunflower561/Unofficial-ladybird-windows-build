@@ -1485,12 +1485,14 @@ jobs:
           }
 
           Write-Host "Collected $($profiles.Count) raw profile file(s)."
-          & $llvmProfdata merge -failure-mode=all -o $profileData @($profiles.FullName)
+          $mergeArguments = @("merge", "-failure-mode=all", "-o", $profileData) +
+            @($profiles | ForEach-Object { $_.FullName })
+          & $llvmProfdata @mergeArguments
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path $profileData -PathType Leaf)) {
             throw "llvm-profdata failed to merge the training profiles."
           }
 
-          $profileInfo = & $llvmProfdata show --all-functions $profileData 2>&1
+          $profileInfo = & $llvmProfdata show --profile-summary-only $profileData 2>&1
           if ($LASTEXITCODE -ne 0 -or -not $profileInfo) {
             throw "Merged PGO profile failed validation."
           }
