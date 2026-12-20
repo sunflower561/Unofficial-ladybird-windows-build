@@ -2,6 +2,10 @@
 name: Build Ladybird Windows x64
 
 on:
+  push:
+    paths:
+      - ".github/workflows/build windows.yml"
+
   schedule:
     - cron: "0 0 * * *"
       timezone: "Asia/Shanghai"
