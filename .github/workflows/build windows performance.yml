@@ -1,4 +1,5 @@
 name: Ladybird Windows x64 Performance Experiments
+run-name: Ladybird Windows x64 Performance Experiment
 
 "on":
   workflow_dispatch:
