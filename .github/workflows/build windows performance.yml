@@ -1485,7 +1485,7 @@ jobs:
           }
 
           Write-Host "Collected $($profiles.Count) raw profile file(s)."
-          $mergeArguments = @("merge", "-failure-mode=all", "-o", $profileData) +
+          $mergeArguments = @("merge", "-failure-mode=any", "-o", $profileData) +
             @($profiles | ForEach-Object { $_.FullName })
           & $llvmProfdata @mergeArguments
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path $profileData -PathType Leaf)) {
