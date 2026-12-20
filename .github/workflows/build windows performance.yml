@@ -1540,14 +1540,35 @@ jobs:
           )
 
           # Never reuse instrumented objects or the instrumented install tree.
-          if (Test-Path "Build/release") {
-            Remove-Item "Build/release" -Recurse -Force
+          # Preserve vcpkg's installed dependency tree so the final pass does not
+          # needlessly rebuild third-party libraries.
+          $buildDirectory = "Build/release"
+          $installedDependencies = Join-Path $buildDirectory "vcpkg_installed"
+          $preservedDependencies = "C:\lb\cache\pgo-vcpkg-installed"
+          $hadInstalledDependencies = Test-Path $installedDependencies
+
+          if (Test-Path $preservedDependencies) {
+            Remove-Item $preservedDependencies -Recurse -Force
           }
+          if ($hadInstalledDependencies) {
+            Move-Item -LiteralPath $installedDependencies -Destination $preservedDependencies
+          }
+          if (Test-Path $buildDirectory) {
+            Remove-Item $buildDirectory -Recurse -Force
+          }
+          if ($hadInstalledDependencies) {
+            New-Item -ItemType Directory -Force -Path $buildDirectory | Out-Null
+            Move-Item -LiteralPath $preservedDependencies -Destination (Join-Path $buildDirectory "vcpkg_installed")
+            if (-not (Test-Path (Join-Path $buildDirectory "vcpkg_installed"))) {
+              throw "Failed to restore the existing vcpkg installed dependency tree."
+            }
+          }
+
           if (Test-Path "C:\lb\stage") {
             Remove-Item "C:\lb\stage" -Recurse -Force
           }
 
-          Write-Host "Starting clean profile-use Release rebuild."
+          Write-Host "Starting clean profile-use Release rebuild with the existing vcpkg dependencies."
           python Meta/ladybird.py install --jobs 2
           if ($LASTEXITCODE -ne 0) {
             throw "Final PGO profile-use build/install failed."
