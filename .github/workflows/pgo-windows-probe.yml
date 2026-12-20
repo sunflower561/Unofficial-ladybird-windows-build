@@ -144,6 +144,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Combined profile validation failed." }
           Write-Host "Combined profile merge succeeded."
 
+      - name: Upload probe diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ladybird-Windows-PGO-Probe-Diagnostics
+          path: |
+            ${{ runner.temp }}\\clang-pgo\\**\\*
+            ${{ runner.temp }}\\rust-pgo\\**\\*
+          if-no-files-found: warn
+          retention-days: 7
+
       - name: Summarize
         if: always()
         shell: pwsh
