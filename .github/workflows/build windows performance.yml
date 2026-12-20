@@ -239,6 +239,7 @@ jobs:
           "ref=$requestedRef" >> $env:GITHUB_OUTPUT
           "source_mode=$sourceMode" >> $env:GITHUB_OUTPUT
           "vcpkg_hash=$vcpkgHash" >> $env:GITHUB_OUTPUT
+          "vcpkg_baseline=$vcpkgBaseline" >> $env:GITHUB_OUTPUT
           "cargo_hash=$cargoHash" >> $env:GITHUB_OUTPUT
 
           Write-Host "Requested ref: $requestedRef"
@@ -793,6 +794,10 @@ jobs:
 
           if ($env:TEMP -ne "C:\lb\tmp") {
             throw "TEMP is not using the short path."
+          }
+
+          if ($env:VCPKG_ROOT -ne "C:\lb\tools\vcpkg" -or -not (Test-Path "$env:VCPKG_ROOT\vcpkg.exe" -PathType Leaf)) {
+            throw "Latest official vcpkg tool is not active."
           }
 
           Write-Host "All build tools found."
