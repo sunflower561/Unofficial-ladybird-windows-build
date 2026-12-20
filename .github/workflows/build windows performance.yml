@@ -875,8 +875,8 @@ jobs:
           )
 
           # --------------------------------------------------------
-          # Keep upstream's portable x64 CPU baseline and triplet.
-          # Do not inject x86-64-v3, AVX2, or PCLMUL requirements.
+          # Use one consistent x86-64-v3 target for Ladybird and vcpkg dependencies.
+          # This intentionally requires CPUs supporting the x86-64-v3 feature level.
           # --------------------------------------------------------
 
           $cpuPath = "Meta/CMake/compile_options.cmake"
@@ -896,28 +896,42 @@ jobs:
             throw "Expected upstream x86-64-v2 baseline settings were not found."
           }
 
-          # Ladybird's upstream baseline option selects x86-64-v2 (SSE4.2/POPCNT).
-          # This experiment deliberately targets generic x86-64 for wider CPU support.
-          $cpuContent = $cpuContent.Replace('-march=x86-64-v2', '-march=x86-64')
-          $cpuContent = $cpuContent.Replace('-Ctarget-cpu=x86-64-v2', '-Ctarget-cpu=x86-64')
+          # Upstream defaults to x86-64-v2; raise both native code generators to x86-64-v3.
+          # C++/C uses Clang's -march and Rust uses rustc's matching target-cpu.
+          $cpuContent = $cpuContent.Replace('-march=x86-64-v2', '-march=x86-64-v3')
+          $cpuContent = $cpuContent.Replace('-Ctarget-cpu=x86-64-v2', '-Ctarget-cpu=x86-64-v3')
           [System.IO.File]::WriteAllText(
             $cpuPath,
             $cpuContent,
             [System.Text.UTF8Encoding]::new($false)
           )
 
-          if ($cpuContent -match 'x86-64-v[23]|mpclmul' -or
-              $tripletContent -match 'x86-64-v[23]|mpclmul') {
-            throw "Unexpected x86-64-v2/v3 or PCLMUL flags remain."
+          if ($cpuContent -match '-march=x86-64-v2| -Ctarget-cpu=x86-64-v2|mpclmul' -or
+              $tripletContent -match 'x86-64-v2|mpclmul') {
+            throw "Unexpected lower baseline or unsupported PCLMUL flag remains."
           }
 
-          if ($cpuContent -notmatch '-march=x86-64' -or
-              $cpuContent -notmatch '-Ctarget-cpu=x86-64') {
-            throw "Generic x86-64 CPU baseline patch did not apply."
+          if ($cpuContent -notmatch '-march=x86-64-v3' -or
+              $cpuContent -notmatch '-Ctarget-cpu=x86-64-v3') {
+            throw "x86-64-v3 CPU target patch did not apply to both C++ and Rust."
           }
 
-          Write-Host "Generic x86-64 CPU baseline verified for C++ and Rust."
-          Write-Host "No AVX2/x86-64-v2/v3/PCLMUL requirements."
+          # vcpkg builds third-party C/C++ dependencies separately from Ladybird.
+          # Apply the same ISA baseline inside the triplet, not just the main build.
+          if ($tripletContent -notmatch 'VCPKG_C_FLAGS') {
+            $tripletContent += "`nset(VCPKG_C_FLAGS `"-march=x86-64-v3`")`nset(VCPKG_CXX_FLAGS `"-march=x86-64-v3`")`n"
+            [System.IO.File]::WriteAllText(
+              $tripletPath,
+              $tripletContent,
+              [System.Text.UTF8Encoding]::new($false)
+            )
+          }
+          if ($tripletContent -notmatch 'VCPKG_C_FLAGS.*x86-64-v3' -or
+              $tripletContent -notmatch 'VCPKG_CXX_FLAGS.*x86-64-v3') {
+            throw "vcpkg C and C++ dependency flags are not both x86-64-v3."
+          }
+
+          Write-Host "x86-64-v3 verified for Ladybird C++/Rust and vcpkg C/C++ dependencies."
 
           # --------------------------------------------------------
           # Windows CMake preset patch
@@ -1008,8 +1022,8 @@ jobs:
           }
 
           Write-Host "Windows preset patched successfully."
-          Write-Host "Main Ladybird CPU target: generic x86-64."
-          Write-Host "vcpkg dependencies: generic x64 triplet."
+          Write-Host "Main Ladybird CPU target: x86-64-v3."
+          Write-Host "vcpkg dependency CPU target: x86-64-v3."
 
       # ==========================================================
       # 9. Build and install
@@ -1158,8 +1172,8 @@ jobs:
             throw "Ninja rules do not contain sccache."
           }
 
-          if ($ninjaContent -match 'x86-64-v3|mpclmul') {
-            throw "Unexpected x86-64-v3/PCLMUL flags found in Ninja rules."
+          if ($ninjaContent -match 'mpclmul' -or $ninjaContent -notmatch 'x86-64-v3') {
+            throw "Ninja rules are missing x86-64-v3 or contain an unexpected PCLMUL flag."
           }
 
           $optimization = "${{ inputs.optimization }}"
@@ -1175,15 +1189,16 @@ jobs:
             throw "Baseline build unexpectedly contains ThinLTO flags."
           }
 
-          if ($ninjaContent -match '-march=native|x86-64-v[23]|mpclmul') {
-            throw "Host-specific or above-baseline CPU flags found in Ninja rules."
+          if ($ninjaContent -match '-march=native|x86-64-v2|mpclmul') {
+            throw "Host-specific, lower-baseline, or unsupported CPU flags found in Ninja rules."
           }
 
-          if ($ninjaContent -notmatch '-march=x86-64') {
-            throw "Generic x86-64 compile target is missing from Ninja rules."
+          if ($ninjaContent -notmatch '-march=x86-64-v3' -or
+              $ninjaContent -notmatch 'target-cpu=x86-64-v3') {
+            throw "x86-64-v3 compile targets for C++ and Rust are missing from generated build rules."
           }
 
-          Write-Host "Generic x86-64 C++ compile target verified."
+          Write-Host "x86-64-v3 C++ and Rust compile targets verified."
           Write-Host "CMake cache verification passed."
           Write-Host "C/C++ sccache launchers verified."
           Write-Host "Generic x86-64 CPU baseline verified."
@@ -2917,8 +2932,8 @@ jobs:
           )
 
           # --------------------------------------------------------
-          # Keep upstream's portable x64 CPU baseline and triplet.
-          # Do not inject x86-64-v3, AVX2, or PCLMUL requirements.
+          # Use one consistent x86-64-v3 target for Ladybird and vcpkg dependencies.
+          # This intentionally requires CPUs supporting the x86-64-v3 feature level.
           # --------------------------------------------------------
 
           $cpuPath = "Meta/CMake/compile_options.cmake"
@@ -3182,8 +3197,8 @@ jobs:
             throw "Ninja rules do not contain sccache."
           }
 
-          if ($ninjaContent -match 'x86-64-v3|mpclmul') {
-            throw "Unexpected x86-64-v3/PCLMUL flags found in Ninja rules."
+          if ($ninjaContent -match 'mpclmul' -or $ninjaContent -notmatch 'x86-64-v3') {
+            throw "Ninja rules are missing x86-64-v3 or contain an unexpected PCLMUL flag."
           }
 
           $optimization = "${{ inputs.optimization }}"
