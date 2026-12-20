@@ -2702,12 +2702,13 @@ jobs:
           UPSTREAM_SHORT: ${{ needs.build.outputs.upstream_short }}
           OPTIMIZATION: ${{ inputs.optimization }}
           RUN_NUMBER: ${{ github.run_number }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
           REPOSITORY: ${{ github.repository }}
           TARGET_SHA: ${{ github.sha }}
         shell: bash
         run: |
           set -euo pipefail
-          tag="ladybird-windows-${OPTIMIZATION}-${UPSTREAM_SHORT}-run-${RUN_NUMBER}"
+          tag="ladybird-windows-${OPTIMIZATION}-${UPSTREAM_SHORT}-run-${RUN_NUMBER}-attempt-${RUN_ATTEMPT}"
           title="Ladybird Windows x64 ${OPTIMIZATION} experiment"
           notes="$(cat <<EOF
           Experimental Windows x64 build; this is a prerelease, not an official Ladybird release.
