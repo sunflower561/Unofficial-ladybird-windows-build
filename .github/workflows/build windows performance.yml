@@ -1214,7 +1214,7 @@ jobs:
           Write-Host "x86-64-v3 C++ and Rust compile targets verified."
           Write-Host "CMake cache verification passed."
           Write-Host "C/C++ sccache launchers verified."
-          Write-Host "Generic x86-64 CPU baseline verified."
+          Write-Host "x86-64-v3 CPU target verified."
 
           # --------------------------------------------------------
           # Prepare runtime stage.
