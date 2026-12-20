@@ -18,6 +18,11 @@ run-name: Ladybird Windows x64 Performance (${{ inputs.optimization || 'manual' 
           - baseline
           - thinlto
           - pgo
+      publish_release:
+        description: "Publish this experiment as a GitHub prerelease"
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -31,12 +36,13 @@ jobs:
     name: Windows x64 performance experiment
     runs-on: windows-2025
     timeout-minutes: 360
+    outputs:
+      upstream_sha: ${{ steps.upstream.outputs.sha }}
+      upstream_short: ${{ steps.upstream.outputs.short }}
 
     env:
       CARGO_TERM_COLOR: always
       VCPKG_DISABLE_METRICS: "1"
-      VCPKG_MAX_CONCURRENCY: "2"
-      CMAKE_BUILD_PARALLEL_LEVEL: "2"
       CMAKE_GENERATOR: Ninja
 
       CARGO_HOME: C:\lb\cache\cargo
@@ -93,9 +99,23 @@ jobs:
 
           "TMP=C:\lb\tmp" >> $env:GITHUB_ENV
           "TEMP=C:\lb\tmp" >> $env:GITHUB_ENV
+          # Derive safe parallelism from actual runner CPU and memory.
+          # Ladybird is memory intensive; reserve resources and cap at four workers.
+          $logicalCores = [Environment]::ProcessorCount
+          $memoryBytes = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+          $memoryGb = [math]::Floor($memoryBytes / 1GB)
+          $cpuLimit = [math]::Max(1, $logicalCores - 1)
+          $memoryLimit = [math]::Max(1, [math]::Floor($memoryGb / 6))
+          $parallelJobs = [int][math]::Min(4, [math]::Min($cpuLimit, $memoryLimit))
+
+          "LB_BUILD_JOBS=$parallelJobs" >> $env:GITHUB_ENV
+          "VCPKG_MAX_CONCURRENCY=$parallelJobs" >> $env:GITHUB_ENV
+          "CMAKE_BUILD_PARALLEL_LEVEL=$parallelJobs" >> $env:GITHUB_ENV
           "CCACHE_DISABLE=1" >> $env:GITHUB_ENV
 
           Write-Host "Short-path environment initialized."
+          Write-Host "Runner resources: $logicalCores logical cores, $memoryGb GB RAM."
+          Write-Host "Selected parallel build jobs: $parallelJobs."
 
       # ==========================================================
       # 2. Fetch upstream source
@@ -862,7 +882,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: C:\lb\cache\sccache
-          key: ladybird-sccache-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}-${{ steps.upstream.outputs.short }}
+          key: ladybird-sccache-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}
           restore-keys: |
             ladybird-sccache-${{ runner.os }}-x64-v3-${{ steps.tools.outputs.llvm_version }}-${{ steps.tools.outputs.sccache_version }}-
             ladybird-sccache-${{ runner.os }}-x64-v3-
@@ -1212,7 +1232,10 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
-          $jobs = 2
+          $jobs = [int]$env:LB_BUILD_JOBS
+          if ($jobs -lt 1 -or $jobs -gt 4) {
+            throw "Invalid dynamically selected build parallelism: $jobs"
+          }
 
           Write-Host "Upstream commit: ${{ steps.upstream.outputs.sha }}"
           Write-Host "Build jobs: $jobs"
@@ -1569,7 +1592,8 @@ jobs:
           }
 
           Write-Host "Starting clean profile-use Release rebuild with the existing vcpkg dependencies."
-          python Meta/ladybird.py install --jobs 2
+          $jobs = [int]$env:LB_BUILD_JOBS
+          python Meta/ladybird.py install --jobs "$jobs"
           if ($LASTEXITCODE -ne 0) {
             throw "Final PGO profile-use build/install failed."
           }
@@ -2514,7 +2538,32 @@ jobs:
             throw "Unexpected files found in distribution directory."
           }
 
-          Write-Host "Both final packages verified."
+          # Inspect the portable archive itself, not only its ZIP file size.
+          $archiveCheck = "C:\\lb\\tmp\\portable-archive-check"
+          if (Test-Path $archiveCheck) {
+            Remove-Item $archiveCheck -Recurse -Force
+          }
+          Expand-Archive -LiteralPath $portable -DestinationPath $archiveCheck -Force
+
+          foreach ($required in @(
+            "bin\\ladybird.exe",
+            "bin\\ladybird-driver.exe"
+          )) {
+            if (-not (Test-Path (Join-Path $archiveCheck $required) -PathType Leaf)) {
+              throw "Portable ZIP is missing required runtime file: $required"
+            }
+          }
+          if (-not (Test-Path (Join-Path $archiveCheck "share") -PathType Container)) {
+            throw "Portable ZIP is missing the runtime share directory."
+          }
+
+          $archiveExecutables = @(Get-ChildItem $archiveCheck -Filter "*.exe" -File -Recurse)
+          if ($archiveExecutables.Count -lt 2) {
+            throw "Portable ZIP does not contain the expected executable set."
+          }
+          Remove-Item $archiveCheck -Recurse -Force
+
+          Write-Host "Both final packages and the extracted portable layout verified."
 
       # ==========================================================
       # 15. Compiler cache statistics
@@ -2592,4 +2641,60 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 14
+
+  publish-release:
+    name: Publish optional performance prerelease
+    if: inputs.publish_release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: "Ladybird-Windows-x64-Performance-${{ inputs.optimization }}"
+          path: release-assets
+
+      - name: Validate release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "release-assets/Ladybird Windows Setup.exe"
+          test -s "release-assets/Ladybird Windows Portable.zip"
+          test "$(find release-assets -maxdepth 1 -type f | wc -l)" -eq 2
+
+      - name: Create experimental GitHub prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_SHA: ${{ needs.build.outputs.upstream_sha }}
+          UPSTREAM_SHORT: ${{ needs.build.outputs.upstream_short }}
+          OPTIMIZATION: ${{ inputs.optimization }}
+          RUN_NUMBER: ${{ github.run_number }}
+          REPOSITORY: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="ladybird-windows-${OPTIMIZATION}-${UPSTREAM_SHORT}-run-${RUN_NUMBER}"
+          title="Ladybird Windows x64 ${OPTIMIZATION} experiment"
+          notes="$(cat <<EOF
+          Experimental Windows x64 build; this is a prerelease, not an official Ladybird release.
+
+          Upstream repository: https://github.com/LadybirdBrowser/ladybird
+          Upstream commit: ${UPSTREAM_SHA}
+          Optimization: ${OPTIMIZATION}
+          Workflow run: https://github.com/${REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          CPU target: x86-64-v3
+          EOF
+          )"
+          gh release create "$tag" \
+            "release-assets/Ladybird Windows Setup.exe" \
+            "release-assets/Ladybird Windows Portable.zip" \
+            --repo "$REPOSITORY" \
+            --target "$TARGET_SHA" \
+            --title "$title" \
+            --notes "$notes" \
+            --prerelease
 
