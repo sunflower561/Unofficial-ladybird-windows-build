@@ -113,10 +113,6 @@ jobs:
           $requestedRef = $env:UPSTREAM_REF
           $ref = $requestedRef
           $sourceMode = "explicit-ref"
-          $cutoffBeijing = ""
-          $mergedPrNumber = ""
-          $mergedPrTitle = ""
-          $mergedAt = ""
 
           if ([string]::IsNullOrWhiteSpace($requestedRef)) {
             throw "Upstream ref cannot be empty."
@@ -221,10 +217,6 @@ jobs:
           "short=$short" >> $env:GITHUB_OUTPUT
           "ref=$requestedRef" >> $env:GITHUB_OUTPUT
           "source_mode=$sourceMode" >> $env:GITHUB_OUTPUT
-          "cutoff_beijing=$cutoffBeijing" >> $env:GITHUB_OUTPUT
-          "merged_pr_number=$mergedPrNumber" >> $env:GITHUB_OUTPUT
-          "merged_pr_title=$mergedPrTitle" >> $env:GITHUB_OUTPUT
-          "merged_at=$mergedAt" >> $env:GITHUB_OUTPUT
           "vcpkg_hash=$vcpkgHash" >> $env:GITHUB_OUTPUT
           "cargo_hash=$cargoHash" >> $env:GITHUB_OUTPUT
 
