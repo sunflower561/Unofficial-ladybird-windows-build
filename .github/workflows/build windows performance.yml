@@ -1509,7 +1509,7 @@ jobs:
           }
 
           $profileFlag = "/clang:-fprofile-instr-use=C:/lb/pgo/ladybird.profdata"
-          foreach ($key in @("CMAKE_C_FLAGS", "CMAKE_CXX_FLAGS", "CMAKE_EXE_LINKER_FLAGS", "CMAKE_SHARED_LINKER_FLAGS")) {
+          foreach ($key in @("CMAKE_C_FLAGS", "CMAKE_CXX_FLAGS")) {
             $current = [string]$windowsBase.cacheVariables[$key]
             if ($current -notmatch '(?i)-fprofile-instr-generate') {
               throw "Instrumented preset lost its expected PGO flag in $key."
@@ -1519,6 +1519,13 @@ jobs:
               throw "Unable to replace all PGO instrumentation flags in $key."
             }
             $windowsBase.cacheVariables[$key] = $updated
+          }
+
+          # The final link only needs the ordinary profile runtime dependencies;
+          # profile-use is a compiler code-generation option, not a linker option.
+          foreach ($key in @("CMAKE_EXE_LINKER_FLAGS", "CMAKE_SHARED_LINKER_FLAGS")) {
+            $current = [string]$windowsBase.cacheVariables[$key]
+            $windowsBase.cacheVariables[$key] = $current.Replace(" /clang:-fprofile-instr-generate", "").Trim()
           }
 
           $windowsBase.cacheVariables.Remove("CMAKE_C_COMPILER_LAUNCHER")
