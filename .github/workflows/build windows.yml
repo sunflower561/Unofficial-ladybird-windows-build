@@ -1223,7 +1223,7 @@ jobs:
           $marker = "# LADYBIRD_SIMDJSON_CLANG_CL_HASWELL_RUNTIME_DISPATCH_FIX"
           if (-not $portContent.Contains($marker)) {
             $anchor = "vcpkg_check_features("
-            if ([regex]::Matches($portContent, '(?m)^vcpkg_check_features\\(').Count -ne 1) {
+            if ([regex]::Matches($portContent, '(?m)^vcpkg_check_features\(').Count -ne 1) {
               throw "Unexpected versioned simdjson portfile structure."
             }
             $patch = @(
