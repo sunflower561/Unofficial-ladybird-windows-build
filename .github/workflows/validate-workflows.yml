@@ -22,10 +22,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-        with:
-          ref: main
+      - name: Download repository source without git checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/source"
+          curl -fsSL "https://codeload.github.com/${GITHUB_REPOSITORY}/tar.gz/refs/heads/main" |
+            tar -xz --strip-components=1 -C "$RUNNER_TEMP/source"
+          test -d "$RUNNER_TEMP/source/.github/workflows"
 
       - name: Install latest actionlint
         shell: bash
@@ -42,4 +46,6 @@ jobs:
 
       - name: Validate every workflow
         shell: bash
-        run: actionlint -color
+        run: |
+          set -euo pipefail
+          actionlint -color "$RUNNER_TEMP"/source/.github/workflows/*.yml "$RUNNER_TEMP"/source/.github/workflows/*.yaml
