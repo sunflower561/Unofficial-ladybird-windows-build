@@ -1150,12 +1150,21 @@ jobs:
             throw "Ladybird baseline CPU target option is not ON."
           }
 
-          if ($verifyWindows.cacheVariables["CMAKE_C_COMPILER_LAUNCHER"] -ne "C:/lb/tools/sccache/sccache.exe") {
-            throw "C compiler launcher configuration failed."
+          $verifiedOptimization = "${{ inputs.optimization }}"
+          if ($verifiedOptimization -eq "pgo") {
+            if ($verifyWindows.cacheVariables.ContainsKey("CMAKE_C_COMPILER_LAUNCHER") -or
+                $verifyWindows.cacheVariables.ContainsKey("CMAKE_CXX_COMPILER_LAUNCHER")) {
+              throw "PGO mode must remove both C/C++ compiler launchers before instrumented compilation."
+            }
           }
+          else {
+            if ($verifyWindows.cacheVariables["CMAKE_C_COMPILER_LAUNCHER"] -ne "C:/lb/tools/sccache/sccache.exe") {
+              throw "C compiler launcher configuration failed."
+            }
 
-          if ($verifyWindows.cacheVariables["CMAKE_CXX_COMPILER_LAUNCHER"] -ne "C:/lb/tools/sccache/sccache.exe") {
-            throw "C++ compiler launcher configuration failed."
+            if ($verifyWindows.cacheVariables["CMAKE_CXX_COMPILER_LAUNCHER"] -ne "C:/lb/tools/sccache/sccache.exe") {
+              throw "C++ compiler launcher configuration failed."
+            }
           }
 
           if ($verifyWindows.cacheVariables["CMAKE_INSTALL_PREFIX"] -ne "C:/lb/stage") {
