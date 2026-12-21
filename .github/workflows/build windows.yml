@@ -1032,17 +1032,23 @@ jobs:
           # dispatch to its other supported kernels.
           if ($tripletContent -notmatch 'VCPKG_C_FLAGS.*?/clang:-march=x86-64-v3') {
             $tripletContent = $tripletContent.TrimEnd() +
-              "`r`nstring(APPEND VCPKG_C_FLAGS \" /clang:-march=x86-64-v3\")`r`n"
+              [Environment]::NewLine +
+              'string(APPEND VCPKG_C_FLAGS " /clang:-march=x86-64-v3")' +
+              [Environment]::NewLine
           }
 
           if ($tripletContent -notmatch 'VCPKG_CXX_FLAGS.*?/clang:-march=x86-64-v3') {
             $tripletContent = $tripletContent.TrimEnd() +
-              "`r`nstring(APPEND VCPKG_CXX_FLAGS \" /clang:-march=x86-64-v3\")`r`n"
+              [Environment]::NewLine +
+              'string(APPEND VCPKG_CXX_FLAGS " /clang:-march=x86-64-v3")' +
+              [Environment]::NewLine
           }
 
           if ($tripletContent -notmatch 'SIMDJSON_IMPLEMENTATION_HASWELL=0') {
             $tripletContent = $tripletContent.TrimEnd() +
-              "`r`nstring(APPEND VCPKG_CXX_FLAGS \" /clang:-DSIMDJSON_IMPLEMENTATION_HASWELL=0\")`r`n"
+              [Environment]::NewLine +
+              'string(APPEND VCPKG_CXX_FLAGS " /clang:-DSIMDJSON_IMPLEMENTATION_HASWELL=0")' +
+              [Environment]::NewLine
           }
 
           [System.IO.File]::WriteAllText(
