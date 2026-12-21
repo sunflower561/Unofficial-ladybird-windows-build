@@ -1093,6 +1093,58 @@ jobs:
           $windowsBase.cacheVariables["CMAKE_INSTALL_PREFIX"] = "C:/lb/stage"
 
           $optimization = "${{ inputs.optimization }}"
+          if ($optimization -eq "pgo") {
+            # CMake's WINDOWS_EXPORT_ALL_SYMBOLS scans COFF objects and treats
+            # Clang's private PGO counter globals (__profc_/__profd_) as DLL
+            # exports. Filter only those compiler-generated symbols; preserve
+            # every real Ladybird export unchanged.
+            $nmWrapperSource = @'
+          using System;
+          using System.Diagnostics;
+
+          public static class PgoNmFilter
+          {
+              public static int Main(string[] args)
+              {
+                  var start = new ProcessStartInfo
+                  {
+                      FileName = @"C:\Program Files\LLVM\bin\llvm-nm.exe",
+                      UseShellExecute = false,
+                      RedirectStandardOutput = true
+                  };
+
+                  foreach (var arg in args)
+                      start.ArgumentList.Add(arg);
+
+                  using (var process = Process.Start(start))
+                  {
+                      string line;
+                      while ((line = process.StandardOutput.ReadLine()) != null)
+                      {
+                          if (line.Contains("__profc_", StringComparison.Ordinal) ||
+                              line.Contains("__profd_", StringComparison.Ordinal))
+                              continue;
+
+                          Console.WriteLine(line);
+                      }
+
+                      process.WaitForExit();
+                      return process.ExitCode;
+                  }
+              }
+          }
+          '@
+
+            $nmWrapper = "C:\lb\tools\llvm-nm-pgo-filter.exe"
+            Add-Type -TypeDefinition $nmWrapperSource -Language CSharp -OutputAssembly $nmWrapper -OutputType ConsoleApplication
+
+            if (-not (Test-Path $nmWrapper -PathType Leaf)) {
+              throw "PGO llvm-nm export-filter wrapper was not created."
+            }
+
+            $windowsBase.cacheVariables["CMAKE_NM"] = "C:/lb/tools/llvm-nm-pgo-filter.exe"
+            Write-Host "PGO CMake symbol scan will exclude private LLVM instrumentation counters."
+          }
           if ($optimization -notin @("baseline", "thinlto", "pgo")) {
             throw "Unsupported optimization mode: $optimization"
           }
