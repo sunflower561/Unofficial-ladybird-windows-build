@@ -44,7 +44,7 @@ jobs:
       CARGO_TERM_COLOR: always
       VCPKG_DISABLE_METRICS: "1"
       CMAKE_GENERATOR: Ninja
-      CMAKE_MAKE_PROGRAM: C:\\lb\\tools\\ninja\\ninja.exe
+      CMAKE_MAKE_PROGRAM: C:\lb\tools\ninja\ninja.exe
 
       CARGO_HOME: C:\lb\cache\cargo
       VCPKG_DEFAULT_BINARY_CACHE: C:\lb\cache\vcpkg
