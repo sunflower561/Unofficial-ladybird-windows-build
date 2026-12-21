@@ -1450,9 +1450,13 @@ jobs:
 
           $actualC = Normalize-CMakePath $cacheValues["CMAKE_C_COMPILER_LAUNCHER"]
           $actualCxx = Normalize-CMakePath $cacheValues["CMAKE_CXX_COMPILER_LAUNCHER"]
+          $actualNm = Normalize-CMakePath $cacheValues["CMAKE_NM"]
           $ninjaContent = Get-Content $ninjaFile -Raw
 
           if ($optimization -eq "pgo") {
+            if ($actualNm -ne "c:/lb/tools/llvm-nm-pgo-filter.exe") {
+              throw "PGO CMake symbol scanner is not using the instrumentation-counter filter. Actual: $actualNm"
+            }
             if ($actualC -or $actualCxx -or $ninjaContent -match '(?i)sccache\.exe') {
               throw "PGO mode must not use sccache."
             }
