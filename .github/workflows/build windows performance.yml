@@ -1272,7 +1272,7 @@ jobs:
           }
 
           $verify = Get-Content $portfilePath -Raw
-          if (-not $verify.Contains($marker) -or $verify -notmatch 'implementation_detection\\.h') {
+          if (-not $verify.Contains($marker) -or $verify -notmatch 'implementation_detection\.h') {
             throw "Versioned simdjson overlay patch verification failed."
           }
           "VCPKG_OVERLAY_PORTS=$overlayRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
