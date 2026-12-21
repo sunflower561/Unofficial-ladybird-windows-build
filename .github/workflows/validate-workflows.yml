@@ -49,7 +49,7 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -d '' workflow_files < <(
-            find "$RUNNER_TEMP/source/.github/workflows" -maxdepth 1 -type f \\( -name '*.yml' -o -name '*.yaml' \\) -print0
+            find "$RUNNER_TEMP/source/.github/workflows" -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) -print0
           )
           if (( ${#workflow_files[@]} == 0 )); then
             echo "No workflow files found." >&2
