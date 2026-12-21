@@ -37,7 +37,6 @@ jobs:
       VCPKG_MAX_CONCURRENCY: "2"
       CMAKE_BUILD_PARALLEL_LEVEL: "2"
       CMAKE_GENERATOR: Ninja
-      CMAKE_MAKE_PROGRAM: C:\lb\tools\ninja\ninja.exe
 
       CARGO_HOME: C:\lb\cache\cargo
       VCPKG_DEFAULT_BINARY_CACHE: C:\lb\cache\vcpkg
@@ -819,6 +818,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "vcpkg remote setup failed." }
           git -C $root fetch origin $baseline
           if ($LASTEXITCODE -ne 0) { throw "Pinned vcpkg baseline fetch failed: $baseline" }
+          $isShallow = (git -C $root rev-parse --is-shallow-repository).Trim()
+          if ($LASTEXITCODE -ne 0 -or $isShallow -ne "false") {
+            throw "vcpkg must have complete Git history for versioned port trees."
+          }
           git -C $root checkout --detach FETCH_HEAD
           if ($LASTEXITCODE -ne 0) { throw "Pinned vcpkg checkout failed." }
           $commit = (git -C $root rev-parse HEAD).Trim()
