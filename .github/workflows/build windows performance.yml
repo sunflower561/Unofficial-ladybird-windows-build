@@ -44,6 +44,7 @@ jobs:
       CARGO_TERM_COLOR: always
       VCPKG_DISABLE_METRICS: "1"
       CMAKE_GENERATOR: Ninja
+      CMAKE_MAKE_PROGRAM: C:\\lb\\tools\\ninja\\ninja.exe
 
       CARGO_HOME: C:\lb\cache\cargo
       VCPKG_DEFAULT_BINARY_CACHE: C:\lb\cache\vcpkg
@@ -805,7 +806,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "vcpkg git init failed." }
           git -C $root remote add origin https://github.com/microsoft/vcpkg.git
           if ($LASTEXITCODE -ne 0) { throw "vcpkg remote setup failed." }
-          git -C $root fetch --depth=1 origin $env:VCPKG_BASELINE
+          git -C $root fetch origin $env:VCPKG_BASELINE
           if ($LASTEXITCODE -ne 0) { throw "Latest vcpkg checkout failed." }
           git -C $root checkout --detach FETCH_HEAD
           if ($LASTEXITCODE -ne 0) { throw "vcpkg checkout failed." }
