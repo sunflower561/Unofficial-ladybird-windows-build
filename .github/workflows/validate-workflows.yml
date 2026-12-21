@@ -48,4 +48,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          actionlint -color "$RUNNER_TEMP"/source/.github/workflows/*.yml "$RUNNER_TEMP"/source/.github/workflows/*.yaml
+          mapfile -d '' workflow_files < <(
+            find "$RUNNER_TEMP/source/.github/workflows" -maxdepth 1 -type f \\( -name '*.yml' -o -name '*.yaml' \\) -print0
+          )
+          if (( ${#workflow_files[@]} == 0 )); then
+            echo "No workflow files found." >&2
+            exit 1
+          fi
+          actionlint -color "${workflow_files[@]}"
