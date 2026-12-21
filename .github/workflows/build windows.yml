@@ -806,11 +806,11 @@ jobs:
           if (-not (Test-Path $manifestPath -PathType Leaf)) { throw "Upstream vcpkg.json missing." }
           $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
           $baseline = [string]$manifest.'builtin-baseline'
-          if ($baseline -notmatch '^[0-9a-fA-F]{40}\\z') {
+          if ($baseline -notmatch '^[0-9a-fA-F]{40}\z') {
             throw "Invalid or missing vcpkg builtin-baseline: $baseline"
           }
 
-          $root = "C:\\lb\\src\\Build\\vcpkg-release"
+          $root = "C:\lb\src\Build\vcpkg-release"
           if (Test-Path $root) { Remove-Item $root -Recurse -Force }
           New-Item -ItemType Directory -Force -Path (Split-Path $root -Parent) | Out-Null
           git init $root
@@ -826,15 +826,15 @@ jobs:
             throw "vcpkg checkout does not match upstream builtin-baseline."
           }
 
-          & "$root\\bootstrap-vcpkg.bat" -disableMetrics
+          & "$root\bootstrap-vcpkg.bat" -disableMetrics
           if ($LASTEXITCODE -ne 0) { throw "Pinned vcpkg bootstrap failed." }
-          if (-not (Test-Path "$root\\vcpkg.exe" -PathType Leaf)) {
+          if (-not (Test-Path "$root\vcpkg.exe" -PathType Leaf)) {
             throw "vcpkg.exe missing after bootstrap."
           }
           "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
           "$root" >> $env:GITHUB_PATH
           Write-Host "Pinned vcpkg baseline: $commit"
-          Write-Host ((& "$root\\vcpkg.exe" version | Out-String).Trim())
+          Write-Host ((& "$root\vcpkg.exe" version | Out-String).Trim())
 
       - name: Verify Windows build tools and short paths
         shell: pwsh
