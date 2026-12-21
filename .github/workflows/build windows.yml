@@ -2489,7 +2489,7 @@ jobs:
           # With the tag already present, --verify-tag creates the release
           # against that exact commit without asking the release API to create it.
           $tagRef = "repos/$env:GITHUB_REPOSITORY/git/refs/tags/$tag"
-          gh api $tagRef *> $null
+          gh api "repos/$env:GITHUB_REPOSITORY/git/ref/tags/$tag" *> $null
           $tagExists = ($LASTEXITCODE -eq 0)
 
           if ($tagExists) {
