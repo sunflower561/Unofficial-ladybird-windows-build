@@ -1024,15 +1024,25 @@ jobs:
             throw "Unexpected upstream release triplet structure."
           }
 
-          # vcpkg uses clang-cl in MSVC driver mode; route the ISA flag through /clang:.
-          $v3Flags = @'
+          # vcpkg uses clang-cl in MSVC driver mode; route ISA and
+          # dependency-specific compiler definitions through /clang:.
+          # x86-64-v3 does not include PCLMUL. simdjson's clang-cl/MSVC
+          # detection incorrectly enables its Haswell implementation from
+          # AVX2 alone, so disable that implementation and retain runtime
+          # dispatch to its other supported kernels.
+          if ($tripletContent -notmatch 'VCPKG_C_FLAGS.*?/clang:-march=x86-64-v3') {
+            $tripletContent = $tripletContent.TrimEnd() +
+              "`r`nstring(APPEND VCPKG_C_FLAGS \" /clang:-march=x86-64-v3\")`r`n"
+          }
 
-          string(APPEND VCPKG_C_FLAGS " /clang:-march=x86-64-v3")
-          string(APPEND VCPKG_CXX_FLAGS " /clang:-march=x86-64-v3")
-          '@
+          if ($tripletContent -notmatch 'VCPKG_CXX_FLAGS.*?/clang:-march=x86-64-v3') {
+            $tripletContent = $tripletContent.TrimEnd() +
+              "`r`nstring(APPEND VCPKG_CXX_FLAGS \" /clang:-march=x86-64-v3\")`r`n"
+          }
 
-          if ($tripletContent -notmatch '/clang:-march=x86-64-v3') {
-            $tripletContent = $tripletContent.TrimEnd() + "`r`n" + $v3Flags + "`r`n"
+          if ($tripletContent -notmatch 'SIMDJSON_IMPLEMENTATION_HASWELL=0') {
+            $tripletContent = $tripletContent.TrimEnd() +
+              "`r`nstring(APPEND VCPKG_CXX_FLAGS \" /clang:-DSIMDJSON_IMPLEMENTATION_HASWELL=0\")`r`n"
           }
 
           [System.IO.File]::WriteAllText(
@@ -1045,6 +1055,10 @@ jobs:
           if ($verifyTriplet -notmatch 'VCPKG_C_FLAGS.*?/clang:-march=x86-64-v3' -or
               $verifyTriplet -notmatch 'VCPKG_CXX_FLAGS.*?/clang:-march=x86-64-v3') {
             throw "vcpkg x86-64-v3 C/C++ flags are missing."
+          }
+
+          if ($verifyTriplet -notmatch 'SIMDJSON_IMPLEMENTATION_HASWELL=0') {
+            throw "simdjson Haswell implementation must be disabled for x86-64-v3."
           }
 
           if ($verifyTriplet -match 'mpclmul') {
