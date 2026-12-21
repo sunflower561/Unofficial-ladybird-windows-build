@@ -1151,26 +1151,26 @@ jobs:
               throw "Unexpected simdjson vcpkg portfile structure; refusing an unverified patch."
             }
             $insert = @'
-# LADYBIRD_SIMDJSON_CLANG_CL_HASWELL_RUNTIME_DISPATCH_FIX
-# clang-cl defines _MSC_VER, but unlike native MSVC it supports Clang target regions.
-# Keep native MSVC's feature test; let clang-cl require all Haswell features and
-# compile the Haswell kernel inside its per-function target region.
-set(_ladybird_simdjson_detection_file "${SOURCE_PATH}/include/simdjson/implementation_detection.h")
-if(NOT EXISTS "${_ladybird_simdjson_detection_file}")
-    message(FATAL_ERROR "simdjson implementation_detection.h missing.")
-endif()
-file(READ "${_ladybird_simdjson_detection_file}" _ladybird_simdjson_detection)
-set(_ladybird_simdjson_old_guard "#ifdef _MSC_VER\n// To see why  (__BMI__) && (__PCLMUL__) && (__LZCNT__) are not part of this next line, see")
-set(_ladybird_simdjson_new_guard "#if defined(_MSC_VER) && !defined(__clang__)\n// To see why  (__BMI__) && (__PCLMUL__) && (__LZCNT__) are not part of this next line, see")
-string(FIND "${_ladybird_simdjson_detection}" "${_ladybird_simdjson_old_guard}" _ladybird_simdjson_guard_pos)
-if(_ladybird_simdjson_guard_pos GREATER_EQUAL 0)
-    string(REPLACE "${_ladybird_simdjson_old_guard}" "${_ladybird_simdjson_new_guard}" _ladybird_simdjson_detection "${_ladybird_simdjson_detection}")
-    file(WRITE "${_ladybird_simdjson_detection_file}" "${_ladybird_simdjson_detection}")
-elseif(NOT _ladybird_simdjson_detection MATCHES "#if defined\\(_MSC_VER\\) && !defined\\(__clang__\\)")
-    message(FATAL_ERROR "Unable to apply simdjson clang-cl Haswell runtime-dispatch fix.")
-endif()
-message(STATUS "Ladybird: simdjson Haswell target-region compilation and runtime CPU detection enabled.")
-'@
+          # LADYBIRD_SIMDJSON_CLANG_CL_HASWELL_RUNTIME_DISPATCH_FIX
+          # clang-cl defines _MSC_VER, but unlike native MSVC it supports Clang target regions.
+          # Keep native MSVC's feature test; let clang-cl require all Haswell features and
+          # compile the Haswell kernel inside its per-function target region.
+          set(_ladybird_simdjson_detection_file "${SOURCE_PATH}/include/simdjson/implementation_detection.h")
+          if(NOT EXISTS "${_ladybird_simdjson_detection_file}")
+              message(FATAL_ERROR "simdjson implementation_detection.h missing.")
+          endif()
+          file(READ "${_ladybird_simdjson_detection_file}" _ladybird_simdjson_detection)
+          set(_ladybird_simdjson_old_guard "#ifdef _MSC_VER\n// To see why  (__BMI__) && (__PCLMUL__) && (__LZCNT__) are not part of this next line, see")
+          set(_ladybird_simdjson_new_guard "#if defined(_MSC_VER) && !defined(__clang__)\n// To see why  (__BMI__) && (__PCLMUL__) && (__LZCNT__) are not part of this next line, see")
+          string(FIND "${_ladybird_simdjson_detection}" "${_ladybird_simdjson_old_guard}" _ladybird_simdjson_guard_pos)
+          if(_ladybird_simdjson_guard_pos GREATER_EQUAL 0)
+              string(REPLACE "${_ladybird_simdjson_old_guard}" "${_ladybird_simdjson_new_guard}" _ladybird_simdjson_detection "${_ladybird_simdjson_detection}")
+              file(WRITE "${_ladybird_simdjson_detection_file}" "${_ladybird_simdjson_detection}")
+          elseif(NOT _ladybird_simdjson_detection MATCHES "#if defined\\(_MSC_VER\\) && !defined\\(__clang__\\)")
+              message(FATAL_ERROR "Unable to apply simdjson clang-cl Haswell runtime-dispatch fix.")
+          endif()
+          message(STATUS "Ladybird: simdjson Haswell target-region compilation and runtime CPU detection enabled.")
+          '@
             $insertAt = $portContent.IndexOf($anchor, [System.StringComparison]::Ordinal)
             if ($insertAt -lt 0) { throw "Unable to locate simdjson port insertion point." }
             $portContent = $portContent.Insert($insertAt, $insert + [Environment]::NewLine + [Environment]::NewLine)
