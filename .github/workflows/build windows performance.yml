@@ -2821,4 +2821,3 @@ jobs:
             --title "$title" \
             --notes "$notes" \
             --prerelease
-
