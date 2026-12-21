@@ -1491,9 +1491,30 @@ jobs:
           [System.IO.File]::WriteAllText($trainingFile, $html, [System.Text.UTF8Encoding]::new($false))
           $trainingUrl = ([System.Uri]$trainingFile).AbsoluteUri
 
+          # CMake's install prefix does not necessarily carry vcpkg runtime DLLs
+          # beside the executable. The packaging stage copies them later, but PGO
+          # training happens earlier, so expose the exact Release vcpkg runtime bin.
+          $vcpkgRuntimeBin = "C:\lb\src\Build\release\vcpkg_installed\x64-windows\bin"
+          if (-not (Test-Path $vcpkgRuntimeBin -PathType Container)) {
+            throw "PGO training cannot find the Release vcpkg runtime DLL directory: $vcpkgRuntimeBin"
+          }
+
+          $runtimeSearchPaths = @($vcpkgRuntimeBin)
+          if (-not [string]::IsNullOrWhiteSpace($env:VCToolsRedistDir) -and
+              (Test-Path $env:VCToolsRedistDir -PathType Container)) {
+            $crtDirectories = @(
+              Get-ChildItem $env:VCToolsRedistDir -Directory -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -like "Microsoft.VC*.CRT" -and $_.FullName -match "[\\/]x64[\\/]" }
+            )
+            $runtimeSearchPaths += @($crtDirectories | ForEach-Object { $_.FullName })
+          }
+          $env:PATH = (($runtimeSearchPaths + @($env:PATH -split ";" | Where-Object { $_ })) -join ";")
+
           $env:LLVM_PROFILE_FILE = Join-Path $profileDirectory "%p-%m.profraw"
           $env:LADYBIRD_ATTACH_CONSOLE = "1"
 
+          Write-Host "PGO runtime DLL search paths:"
+          $runtimeSearchPaths | ForEach-Object { Write-Host "  $_" }
           Write-Host "Starting instrumented browser training against $trainingUrl"
           $process = Start-Process -FilePath $browser -ArgumentList @($trainingUrl) -WorkingDirectory "C:\lb\stage\bin" -PassThru
 
