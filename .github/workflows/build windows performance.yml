@@ -1098,26 +1098,21 @@ jobs:
           }
 
           if ($optimization -eq "thinlto") {
-            foreach ($key in @(
-              "CMAKE_C_FLAGS",
-              "CMAKE_CXX_FLAGS",
-              "CMAKE_EXE_LINKER_FLAGS",
-              "CMAKE_SHARED_LINKER_FLAGS"
-            )) {
+            # clang-cl options belong on compile commands. CMake's MSVC-style
+            # Ninja linker rule invokes lld-link directly, not the clang-cl
+            # driver, so /clang: options must never be placed in linker flags.
+            foreach ($key in @("CMAKE_C_FLAGS", "CMAKE_CXX_FLAGS")) {
               $current = [string]$windowsBase.cacheVariables[$key]
               if ($current -notmatch '(?i)-flto=thin') {
                 $windowsBase.cacheVariables[$key] = ($current + " /clang:-flto=thin").Trim()
               }
             }
-            Write-Host "ThinLTO enabled for C/C++ compilation and linking."
+            Write-Host "ThinLTO enabled on C/C++ compilation; lld-link will consume the emitted LLVM bitcode."
           }
           elseif ($optimization -eq "pgo") {
-            foreach ($key in @(
-              "CMAKE_C_FLAGS",
-              "CMAKE_CXX_FLAGS",
-              "CMAKE_EXE_LINKER_FLAGS",
-              "CMAKE_SHARED_LINKER_FLAGS"
-            )) {
+            # Instrumentation is emitted by clang-cl during compilation.
+            # The direct lld-link invocation must not receive clang-driver flags.
+            foreach ($key in @("CMAKE_C_FLAGS", "CMAKE_CXX_FLAGS")) {
               $current = [string]$windowsBase.cacheVariables[$key]
               if ($current -notmatch '(?i)-fprofile-instr-generate') {
                 $windowsBase.cacheVariables[$key] = ($current + " /clang:-fprofile-instr-generate").Trim()
@@ -1409,10 +1404,14 @@ jobs:
             if ($actualC -or $actualCxx -or $ninjaContent -match '(?i)sccache\.exe') {
               throw "PGO mode must not use sccache."
             }
-            foreach ($key in @("CMAKE_C_FLAGS", "CMAKE_CXX_FLAGS", "CMAKE_EXE_LINKER_FLAGS", "CMAKE_SHARED_LINKER_FLAGS")) {
+            foreach ($key in @("CMAKE_C_FLAGS", "CMAKE_CXX_FLAGS")) {
               if ($cacheValues[$key] -notmatch '(?i)-fprofile-instr-generate') {
-                throw "PGO instrumentation flag missing from $key."
+                throw "PGO instrumentation flag missing from compile setting $key."
               }
+            }
+            if ($cacheValues["CMAKE_EXE_LINKER_FLAGS"] -match '(?i)/clang:-fprofile-instr-generate' -or
+                $cacheValues["CMAKE_SHARED_LINKER_FLAGS"] -match '(?i)/clang:-fprofile-instr-generate') {
+              throw "clang-cl PGO driver flags must not be passed directly to lld-link."
             }
           }
           else {
@@ -1436,10 +1435,14 @@ jobs:
             throw "Ninja rules are missing x86-64-v3 or contain an unexpected PCLMUL flag."
           }
           if ($optimization -eq "thinlto") {
-            if ($cacheValues["CMAKE_CXX_FLAGS"] -notmatch '(?i)-flto=thin' -or
-                $cacheValues["CMAKE_EXE_LINKER_FLAGS"] -notmatch '(?i)-flto=thin' -or
+            if ($cacheValues["CMAKE_C_FLAGS"] -notmatch '(?i)-flto=thin' -or
+                $cacheValues["CMAKE_CXX_FLAGS"] -notmatch '(?i)-flto=thin' -or
                 $ninjaContent -notmatch '(?i)flto=thin') {
-              throw "ThinLTO flags missing from CMakeCache or Ninja rules."
+              throw "ThinLTO compile flags missing from CMakeCache or Ninja rules."
+            }
+            if ($cacheValues["CMAKE_EXE_LINKER_FLAGS"] -match '(?i)/clang:-flto=thin' -or
+                $cacheValues["CMAKE_SHARED_LINKER_FLAGS"] -match '(?i)/clang:-flto=thin') {
+              throw "clang-cl ThinLTO driver flags must not be passed directly to lld-link."
             }
           }
           elseif ($optimization -eq "baseline" -and
