@@ -1032,37 +1032,30 @@ jobs:
             throw "x86-64-v3 CPU target patch did not apply to both C++ and Rust."
           }
 
-          # vcpkg builds third-party C/C++ dependencies separately from Ladybird.
-          # Apply the same ISA baseline inside the triplet, not just the main build.
-          # vcpkg invokes clang-cl through its MSVC-compatible driver interface.
-          # Route Clang-only ISA flags through /clang: to avoid cl.exe option parsing.
-          if ($tripletContent -notmatch 'VCPKG_C_FLAGS.*?/clang:-march=x86-64-v3' -or
-              $tripletContent -notmatch 'SIMDJSON_IMPLEMENTATION_HASWELL=0') {
-            $tripletContent = $tripletContent.TrimEnd() + @'
-
-          string(APPEND VCPKG_C_FLAGS " /clang:-march=x86-64-v3")
-          string(APPEND VCPKG_CXX_FLAGS " /clang:-march=x86-64-v3")
-          # simdjson's clang-cl detection treats AVX2 as sufficient to always
-          # enable Haswell, but PCLMUL is not part of x86-64-v3. Disable only
-          # that implementation; its target-attributed kernels and runtime
-          # fallback remain available without raising the CPU baseline.
-          string(APPEND VCPKG_CXX_FLAGS " /clang:-DSIMDJSON_IMPLEMENTATION_HASWELL=0")
-          '@ + "`r`n"
+          # Keep x86-64-v3 for all vcpkg dependencies. The simdjson
+          # clang-cl detection bug is patched in its own portfile below;
+          # do not disable Haswell or add PCLMUL to the global baseline.
+          if ($tripletContent -notmatch 'VCPKG_C_FLAGS.*?/clang:-march=x86-64-v3') {
+            $tripletContent = $tripletContent.TrimEnd() + [Environment]::NewLine +
+              'string(APPEND VCPKG_C_FLAGS " /clang:-march=x86-64-v3")' + [Environment]::NewLine
           }
-
+          if ($tripletContent -notmatch 'VCPKG_CXX_FLAGS.*?/clang:-march=x86-64-v3') {
+            $tripletContent = $tripletContent.TrimEnd() + [Environment]::NewLine +
+              'string(APPEND VCPKG_CXX_FLAGS " /clang:-march=x86-64-v3")' + [Environment]::NewLine
+          }
           [System.IO.File]::WriteAllText(
             (Join-Path (Get-Location) $tripletPath),
             $tripletContent,
             [System.Text.UTF8Encoding]::new($false)
           )
-
           $verifyTriplet = Get-Content $tripletPath -Raw
           if ($verifyTriplet -notmatch 'VCPKG_C_FLAGS.*?/clang:-march=x86-64-v3' -or
-              $verifyTriplet -notmatch 'VCPKG_CXX_FLAGS.*?/clang:-march=x86-64-v3' -or
-              $verifyTriplet -notmatch 'SIMDJSON_IMPLEMENTATION_HASWELL=0') {
-            throw "vcpkg x86-64-v3 or simdjson compatibility flags are missing."
+              $verifyTriplet -notmatch 'VCPKG_CXX_FLAGS.*?/clang:-march=x86-64-v3') {
+            throw "vcpkg x86-64-v3 C/C++ flags are missing."
           }
-
+          if ($verifyTriplet -match 'SIMDJSON_IMPLEMENTATION_HASWELL=0|mpclmul') {
+            throw "Unexpected simdjson Haswell disablement or global PCLMUL flag remains."
+          }
           Write-Host "x86-64-v3 verified for Ladybird C++/Rust and vcpkg C/C++ dependencies."
 
           # --------------------------------------------------------
@@ -1187,6 +1180,56 @@ jobs:
       # ==========================================================
       # 9. Build and install
       # ==========================================================
+
+      - name: Restore simdjson Haswell runtime dispatch under clang-cl
+        shell: pwsh
+        working-directory: C:\lb\src
+        run: |
+          $ErrorActionPreference = "Stop"
+          $portfilePath = "C:\lb\src\Build\vcpkg-release\ports\simdjson\portfile.cmake"
+          if (-not (Test-Path $portfilePath -PathType Leaf)) {
+            throw "Pinned vcpkg simdjson portfile missing: $portfilePath"
+          }
+          $portContent = Get-Content $portfilePath -Raw
+          $marker = "# LADYBIRD_SIMDJSON_CLANG_CL_HASWELL_RUNTIME_DISPATCH_FIX"
+          if (-not $portContent.Contains($marker)) {
+            $anchor = "vcpkg_check_features("
+            if ([regex]::Matches($portContent, '(?m)^vcpkg_check_features\(').Count -ne 1) {
+              throw "Unexpected simdjson vcpkg portfile structure; refusing an unverified patch."
+            }
+            $insert = @'
+# LADYBIRD_SIMDJSON_CLANG_CL_HASWELL_RUNTIME_DISPATCH_FIX
+# clang-cl defines _MSC_VER, but unlike native MSVC it supports Clang target regions.
+# Keep native MSVC's feature test; let clang-cl require all Haswell features and
+# compile the Haswell kernel inside its per-function target region.
+set(_ladybird_simdjson_detection_file "${SOURCE_PATH}/include/simdjson/implementation_detection.h")
+if(NOT EXISTS "${_ladybird_simdjson_detection_file}")
+    message(FATAL_ERROR "simdjson implementation_detection.h missing.")
+endif()
+file(READ "${_ladybird_simdjson_detection_file}" _ladybird_simdjson_detection)
+set(_ladybird_simdjson_old_guard "#ifdef _MSC_VER\n// To see why  (__BMI__) && (__PCLMUL__) && (__LZCNT__) are not part of this next line, see")
+set(_ladybird_simdjson_new_guard "#if defined(_MSC_VER) && !defined(__clang__)\n// To see why  (__BMI__) && (__PCLMUL__) && (__LZCNT__) are not part of this next line, see")
+string(FIND "${_ladybird_simdjson_detection}" "${_ladybird_simdjson_old_guard}" _ladybird_simdjson_guard_pos)
+if(_ladybird_simdjson_guard_pos GREATER_EQUAL 0)
+    string(REPLACE "${_ladybird_simdjson_old_guard}" "${_ladybird_simdjson_new_guard}" _ladybird_simdjson_detection "${_ladybird_simdjson_detection}")
+    file(WRITE "${_ladybird_simdjson_detection_file}" "${_ladybird_simdjson_detection}")
+elseif(NOT _ladybird_simdjson_detection MATCHES "#if defined\\(_MSC_VER\\) && !defined\\(__clang__\\)")
+    message(FATAL_ERROR "Unable to apply simdjson clang-cl Haswell runtime-dispatch fix.")
+endif()
+message(STATUS "Ladybird: simdjson Haswell target-region compilation and runtime CPU detection enabled.")
+'@
+            $insertAt = $portContent.IndexOf($anchor, [System.StringComparison]::Ordinal)
+            if ($insertAt -lt 0) { throw "Unable to locate simdjson port insertion point." }
+            $portContent = $portContent.Insert($insertAt, $insert + [Environment]::NewLine + [Environment]::NewLine)
+            [System.IO.File]::WriteAllText($portfilePath, $portContent, [System.Text.UTF8Encoding]::new($false))
+          }
+          $verifyPort = Get-Content $portfilePath -Raw
+          if (-not $verifyPort.Contains($marker) -or
+              $verifyPort -notmatch 'implementation_detection\.h' -or
+              $verifyPort -notmatch '!defined\(__clang__\)') {
+            throw "simdjson clang-cl Haswell runtime-dispatch patch verification failed."
+          }
+          Write-Host "simdjson Haswell implementation retained; clang-cl uses per-kernel target attributes and runtime CPU feature detection."
 
       - name: Free disk space before Ladybird build
         shell: pwsh
