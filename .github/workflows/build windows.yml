@@ -2483,16 +2483,29 @@ jobs:
           # No checksum files are uploaded.
 
           # Rebuilds of the same upstream version update the existing release.
+          # Create/move the lightweight tag first. Passing --target to
+          # "gh release create" makes GitHub resolve the commit's workflow-file
+          # changes and can require the unavailable Workflows permission.
+          # With the tag already present, --verify-tag creates the release
+          # against that exact commit without asking the release API to create it.
+          $tagRef = "repos/$env:GITHUB_REPOSITORY/git/refs/tags/$tag"
+          gh api $tagRef *> $null
+          $tagExists = ($LASTEXITCODE -eq 0)
+
+          if ($tagExists) {
+            gh api $tagRef --method PATCH --field "sha=$env:GITHUB_SHA" --field "force=true"
+          } else {
+            gh api "repos/$env:GITHUB_REPOSITORY/git/refs" --method POST --field "ref=refs/tags/$tag" --field "sha=$env:GITHUB_SHA"
+          }
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Creating or updating the release tag failed."
+          }
+
           gh release view $tag --repo "$env:GITHUB_REPOSITORY" *> $null
           $releaseExists = ($LASTEXITCODE -eq 0)
 
           if ($releaseExists) {
-            # Move the release tag to the exact workflow commit used by this build.
-            gh api "repos/$env:GITHUB_REPOSITORY/git/refs/tags/$tag" --method PATCH --field "sha=$env:GITHUB_SHA" --field "force=true"
-            if ($LASTEXITCODE -ne 0) {
-              throw "Updating the release tag failed."
-            }
-
             # Upload the installer first, followed by the portable ZIP.
             gh release upload $tag $setup $portable --repo "$env:GITHUB_REPOSITORY" --clobber
             if ($LASTEXITCODE -ne 0) {
@@ -2508,7 +2521,7 @@ jobs:
               $setup `
               $portable `
               --repo "$env:GITHUB_REPOSITORY" `
-              --target "$env:GITHUB_SHA" `
+              --verify-tag `
               --title "$title" `
               --notes "$notes"
           }
