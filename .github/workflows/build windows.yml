@@ -1,7 +1,6 @@
-
 name: Build Ladybird Windows x64
 
-on:
+"on":
   schedule:
     - cron: "0 0 * * *"
       timezone: "Asia/Shanghai"
