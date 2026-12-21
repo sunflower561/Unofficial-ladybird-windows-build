@@ -37,7 +37,7 @@ jobs:
       VCPKG_MAX_CONCURRENCY: "2"
       CMAKE_BUILD_PARALLEL_LEVEL: "2"
       CMAKE_GENERATOR: Ninja
-      CMAKE_MAKE_PROGRAM: C:\\lb\\tools\\ninja\\ninja.exe
+      CMAKE_MAKE_PROGRAM: C:\lb\tools\ninja\ninja.exe
 
       CARGO_HOME: C:\lb\cache\cargo
       VCPKG_DEFAULT_BINARY_CACHE: C:\lb\cache\vcpkg
