@@ -797,7 +797,9 @@ jobs:
           VCPKG_BASELINE: ${{ steps.upstream.outputs.vcpkg_baseline }}
         run: |
           $ErrorActionPreference = "Stop"
-          $root = "C:\lb\tools\vcpkg"
+          # Meta/ladybird.py uses Build/vcpkg-release as its actual vcpkg checkout.
+          # Pre-seed that exact directory so the upstream helper reuses this verified tool.
+          $root = "C:\lb\src\Build\vcpkg-release"
           if (Test-Path $root) { Remove-Item $root -Recurse -Force }
           git init $root
           if ($LASTEXITCODE -ne 0) { throw "vcpkg git init failed." }
@@ -852,7 +854,7 @@ jobs:
             throw "TEMP is not using the short path."
           }
 
-          if ($env:VCPKG_ROOT -ne "C:\lb\tools\vcpkg" -or -not (Test-Path "$env:VCPKG_ROOT\vcpkg.exe" -PathType Leaf)) {
+          if ($env:VCPKG_ROOT -ne "C:\lb\src\Build\vcpkg-release" -or -not (Test-Path "$env:VCPKG_ROOT\vcpkg.exe" -PathType Leaf)) {
             throw "Latest official vcpkg tool is not active."
           }
 
