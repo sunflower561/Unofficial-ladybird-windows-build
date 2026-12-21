@@ -1185,67 +1185,98 @@ jobs:
       # 9. Build and install
       # ==========================================================
 
-      - name: Restore simdjson Haswell runtime dispatch under clang-cl
+      - name: Patch the exact versioned simdjson port for clang-cl Haswell dispatch
         shell: pwsh
-        working-directory: C:\lb\src
+        working-directory: C:\\lb\\src
         run: |
           $ErrorActionPreference = "Stop"
-          $portfilePath = "C:\lb\src\Build\vcpkg-release\ports\simdjson\portfile.cmake"
-          if (-not (Test-Path $portfilePath -PathType Leaf)) {
-            throw "Pinned vcpkg simdjson portfile missing: $portfilePath"
+          $root = "C:\\lb\\src\\Build\\vcpkg-release"
+          $overlayRoot = "C:\\lb\\overlay-ports"
+          $overlayPort = Join-Path $overlayRoot "simdjson"
+          $archive = "C:\\lb\\simdjson-port.tar"
+
+          $baselineJson = git -C $root show "HEAD:versions/baseline.json"
+          if ($LASTEXITCODE -ne 0) { throw "Unable to read vcpkg version baseline." }
+          $baselineData = $baselineJson | ConvertFrom-Json
+          $simdjsonBaseline = $baselineData.default.simdjson
+          if (-not $simdjsonBaseline) { throw "simdjson is missing from the vcpkg baseline." }
+
+          $versionsJson = git -C $root show "HEAD:versions/s-/simdjson.json"
+          if ($LASTEXITCODE -ne 0) { throw "Unable to read versioned simdjson registry metadata." }
+          $versionsData = $versionsJson | ConvertFrom-Json
+          $versionEntry = $versionsData.versions | Where-Object {
+            $_.version -eq $simdjsonBaseline.baseline -and
+            [int]$_.'port-version' -eq [int]$simdjsonBaseline.'port-version'
+          } | Select-Object -First 1
+          if (-not $versionEntry) {
+            throw "Could not resolve the exact simdjson port tree for baseline $($simdjsonBaseline.baseline)."
+          }
+          $portTree = [string]$versionEntry.'git-tree'
+          if ($portTree -notmatch '^[0-9a-f]{40}$') { throw "Invalid simdjson port tree: $portTree" }
+
+          if (Test-Path $overlayPort) { Remove-Item $overlayPort -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $overlayPort | Out-Null
+          if (Test-Path $archive) { Remove-Item $archive -Force }
+          git -C $root archive --format=tar --output=$archive $portTree
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $archive -PathType Leaf)) {
+            throw "Unable to export exact simdjson port tree $portTree."
+          }
+          tar -xf $archive -C $overlayPort
+          if ($LASTEXITCODE -ne 0) { throw "Unable to extract simdjson overlay port." }
+
+          $portManifestPath = Join-Path $overlayPort "vcpkg.json"
+          $portfilePath = Join-Path $overlayPort "portfile.cmake"
+          if (-not (Test-Path $portManifestPath -PathType Leaf) -or
+              -not (Test-Path $portfilePath -PathType Leaf)) {
+            throw "Exported simdjson overlay port is incomplete."
+          }
+          $portManifest = Get-Content $portManifestPath -Raw | ConvertFrom-Json
+          if ($portManifest.name -ne "simdjson" -or
+              $portManifest.version -ne $simdjsonBaseline.baseline -or
+              [int]$portManifest.'port-version' -ne [int]$simdjsonBaseline.'port-version') {
+            throw "Overlay simdjson version does not match the upstream vcpkg baseline."
           }
 
           $portContent = Get-Content $portfilePath -Raw
           $marker = "# LADYBIRD_SIMDJSON_CLANG_CL_HASWELL_RUNTIME_DISPATCH_FIX"
           if (-not $portContent.Contains($marker)) {
             $anchor = "vcpkg_check_features("
-            if ([regex]::Matches($portContent, '(?m)^vcpkg_check_features\(').Count -ne 1) {
-              throw "Unexpected simdjson vcpkg portfile structure; refusing an unverified patch."
+            if ([regex]::Matches($portContent, '(?m)^vcpkg_check_features\\(').Count -ne 1) {
+              throw "Unexpected versioned simdjson portfile structure."
             }
-
-            $cmakePatchLines = @(
-              '# LADYBIRD_SIMDJSON_CLANG_CL_HASWELL_RUNTIME_DISPATCH_FIX'
-              '# clang-cl defines _MSC_VER, unlike native MSVC, but supports Clang target regions.'
-              '# Keep native MSVC handling; let clang-cl check all Haswell features and use its target region.'
-              'set(_ladybird_simdjson_detection_file "${SOURCE_PATH}/include/simdjson/implementation_detection.h")'
-              'if(NOT EXISTS "${_ladybird_simdjson_detection_file}")'
+            $patch = @(
+              $marker
+              'set(_ladybird_detection_file "${SOURCE_PATH}/include/simdjson/implementation_detection.h")'
+              'if(NOT EXISTS "${_ladybird_detection_file}")'
               '    message(FATAL_ERROR "simdjson implementation_detection.h missing.")'
               'endif()'
-              'file(READ "${_ladybird_simdjson_detection_file}" _ladybird_simdjson_detection)'
-              'set(_ladybird_simdjson_old_guard "#ifdef _MSC_VER\n// To see why  (__BMI__) && (__PCLMUL__) && (__LZCNT__) are not part of this next line, see")'
-              'set(_ladybird_simdjson_new_guard "#if defined(_MSC_VER) && !defined(__clang__)\n// To see why  (__BMI__) && (__PCLMUL__) && (__LZCNT__) are not part of this next line, see")'
-              'string(FIND "${_ladybird_simdjson_detection}" "${_ladybird_simdjson_old_guard}" _ladybird_simdjson_guard_pos)'
-              'if(_ladybird_simdjson_guard_pos GREATER_EQUAL 0)'
-              '    string(REPLACE "${_ladybird_simdjson_old_guard}" "${_ladybird_simdjson_new_guard}" _ladybird_simdjson_detection "${_ladybird_simdjson_detection}")'
-              '    file(WRITE "${_ladybird_simdjson_detection_file}" "${_ladybird_simdjson_detection}")'
-              'elseif(NOT _ladybird_simdjson_detection MATCHES "#if defined\\(_MSC_VER\\) && !defined\\(__clang__\\)")'
-              '    message(FATAL_ERROR "Unable to apply simdjson clang-cl Haswell runtime-dispatch fix.")'
+              'file(READ "${_ladybird_detection_file}" _ladybird_detection)'
+              'set(_ladybird_old_guard "#ifdef _MSC_VER\\n// To see why  (__BMI__) && (__PCLMUL__) && (__LZCNT__) are not part of this next line, see")'
+              'set(_ladybird_new_guard "#if defined(_MSC_VER) && !defined(__clang__)\\n// To see why  (__BMI__) && (__PCLMUL__) && (__LZCNT__) are not part of this next line, see")'
+              'string(FIND "${_ladybird_detection}" "${_ladybird_old_guard}" _ladybird_guard_pos)'
+              'if(_ladybird_guard_pos LESS 0)'
+              '    message(FATAL_ERROR "Expected simdjson MSVC guards were not found in the resolved source.")'
               'endif()'
-              'message(STATUS "Ladybird: simdjson Haswell target-region compilation and runtime CPU detection enabled.")'
+              'string(REPLACE "${_ladybird_old_guard}" "${_ladybird_new_guard}" _ladybird_detection "${_ladybird_detection}")'
+              'file(WRITE "${_ladybird_detection_file}" "${_ladybird_detection}")'
+              'if(_ladybird_detection MATCHES "#ifdef _MSC_VER")'
+              '    message(FATAL_ERROR "Not all simdjson clang-cl guards were patched.")'
+              'endif()'
+              'message(STATUS "Ladybird: patched exact simdjson baseline source; Haswell runtime dispatch remains enabled.")'
             )
-            $insert = ($cmakePatchLines -join [Environment]::NewLine) + [Environment]::NewLine
-            $insertAt = $portContent.IndexOf($anchor, [System.StringComparison]::Ordinal)
-            if ($insertAt -lt 0) {
-              throw "Unable to locate simdjson port insertion point."
-            }
-
-            $portContent = $portContent.Insert($insertAt, $insert + [Environment]::NewLine)
-            [System.IO.File]::WriteAllText(
-              $portfilePath,
-              $portContent,
-              [System.Text.UTF8Encoding]::new($false)
-            )
+            $insert = ($patch -join [Environment]::NewLine) + [Environment]::NewLine
+            $index = $portContent.IndexOf($anchor, [System.StringComparison]::Ordinal)
+            if ($index -lt 0) { throw "simdjson overlay patch insertion point missing." }
+            $portContent = $portContent.Insert($index, $insert + [Environment]::NewLine)
+            [System.IO.File]::WriteAllText($portfilePath, $portContent, [System.Text.UTF8Encoding]::new($false))
           }
 
-          $verifyPort = Get-Content $portfilePath -Raw
-          if (-not $verifyPort.Contains($marker) -or
-              $verifyPort -notmatch 'implementation_detection\.h' -or
-              $verifyPort -notmatch '!defined\(__clang__\)') {
-            throw "simdjson clang-cl Haswell runtime-dispatch patch verification failed."
+          $verify = Get-Content $portfilePath -Raw
+          if (-not $verify.Contains($marker) -or $verify -notmatch 'implementation_detection\\.h') {
+            throw "Versioned simdjson overlay patch verification failed."
           }
-
-          Write-Host "simdjson Haswell implementation retained; clang-cl uses per-kernel target attributes and runtime CPU feature detection."
-
+          "VCPKG_OVERLAY_PORTS=$overlayRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Using exact baseline simdjson $($portManifest.version)#$($portManifest.'port-version') from $portTree with clang-cl runtime-dispatch patch."
       - name: Free disk space before Ladybird build
         shell: pwsh
         run: |
