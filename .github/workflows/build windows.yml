@@ -2483,31 +2483,6 @@ jobs:
 
           Write-Host "Published/updated release: $tag"
           Write-Host "Upstream commit: $sha"
-) { throw "Invalid or missing vcpkg builtin-baseline: $baseline" }
-
-          $root = "C:\lb\src\Build\vcpkg-release"
-          if (Test-Path $root) { Remove-Item $root -Recurse -Force }
-          New-Item -ItemType Directory -Force -Path (Split-Path $root -Parent) | Out-Null
-          git init $root
-          if ($LASTEXITCODE -ne 0) { throw "vcpkg git init failed." }
-          git -C $root remote add origin https://github.com/microsoft/vcpkg.git
-          if ($LASTEXITCODE -ne 0) { throw "vcpkg remote setup failed." }
-          git -C $root fetch --depth=1 origin $baseline
-          if ($LASTEXITCODE -ne 0) { throw "Pinned vcpkg baseline fetch failed: $baseline" }
-          git -C $root checkout --detach FETCH_HEAD
-          if ($LASTEXITCODE -ne 0) { throw "Pinned vcpkg checkout failed." }
-          $commit = (git -C $root rev-parse HEAD).Trim()
-          if ($LASTEXITCODE -ne 0 -or $commit -ne $baseline) { throw "vcpkg checkout does not match upstream builtin-baseline." }
-
-          & "$root\bootstrap-vcpkg.bat" -disableMetrics
-          if ($LASTEXITCODE -ne 0) { throw "Pinned vcpkg bootstrap failed." }
-          if (-not (Test-Path "$root\vcpkg.exe" -PathType Leaf)) { throw "vcpkg.exe missing after bootstrap." }
-          "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
-          "$root" >> $env:GITHUB_PATH
-          Write-Host "Pinned vcpkg baseline: $commit"
-          Write-Host ((& "$root\vcpkg.exe" version | Out-String).Trim())
-
-      # ==========================================================
       # 5. Verify tools
       # ==========================================================
 
