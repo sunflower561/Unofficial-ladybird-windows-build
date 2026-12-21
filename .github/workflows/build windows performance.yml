@@ -1036,11 +1036,17 @@ jobs:
           # Apply the same ISA baseline inside the triplet, not just the main build.
           # vcpkg invokes clang-cl through its MSVC-compatible driver interface.
           # Route Clang-only ISA flags through /clang: to avoid cl.exe option parsing.
-          if ($tripletContent -notmatch 'VCPKG_C_FLAGS.*?/clang:-march=x86-64-v3') {
+          if ($tripletContent -notmatch 'VCPKG_C_FLAGS.*?/clang:-march=x86-64-v3' -or
+              $tripletContent -notmatch 'SIMDJSON_IMPLEMENTATION_HASWELL=0') {
             $tripletContent = $tripletContent.TrimEnd() + @'
 
           string(APPEND VCPKG_C_FLAGS " /clang:-march=x86-64-v3")
           string(APPEND VCPKG_CXX_FLAGS " /clang:-march=x86-64-v3")
+          # simdjson's clang-cl detection treats AVX2 as sufficient to always
+          # enable Haswell, but PCLMUL is not part of x86-64-v3. Disable only
+          # that implementation; its target-attributed kernels and runtime
+          # fallback remain available without raising the CPU baseline.
+          string(APPEND VCPKG_CXX_FLAGS " /clang:-DSIMDJSON_IMPLEMENTATION_HASWELL=0")
           '@ + "`r`n"
           }
 
@@ -1052,8 +1058,9 @@ jobs:
 
           $verifyTriplet = Get-Content $tripletPath -Raw
           if ($verifyTriplet -notmatch 'VCPKG_C_FLAGS.*?/clang:-march=x86-64-v3' -or
-              $verifyTriplet -notmatch 'VCPKG_CXX_FLAGS.*?/clang:-march=x86-64-v3') {
-            throw "vcpkg C/C++ flags are not correctly configured for clang-cl x86-64-v3."
+              $verifyTriplet -notmatch 'VCPKG_CXX_FLAGS.*?/clang:-march=x86-64-v3' -or
+              $verifyTriplet -notmatch 'SIMDJSON_IMPLEMENTATION_HASWELL=0') {
+            throw "vcpkg x86-64-v3 or simdjson compatibility flags are missing."
           }
 
           Write-Host "x86-64-v3 verified for Ladybird C++/Rust and vcpkg C/C++ dependencies."
