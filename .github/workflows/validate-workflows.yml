@@ -35,14 +35,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          release_json="$(curl -fsSL https://api.github.com/repos/rhysd/actionlint/releases/latest)"
-          version="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])' <<< "$release_json")"
-          archive_version="${version#v}"
-          archive="actionlint_${archive_version}_linux_amd64.tar.gz"
-          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/${version}/${archive}" -o "$RUNNER_TEMP/actionlint.tar.gz"
-          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
-          sudo install "$RUNNER_TEMP/actionlint" /usr/local/bin/actionlint
-          actionlint -version
+          go version
+          GOBIN="$RUNNER_TEMP/bin" go install github.com/rhysd/actionlint/cmd/actionlint@latest
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/actionlint" -version
 
       - name: Validate every workflow
         shell: bash
