@@ -1211,7 +1211,7 @@ jobs:
             if (-not $akCmake.Contains($akAnchor)) {
               throw "AK CMake target insertion point was not found for ThinLTO export compatibility."
             }
-            if ($akCmake -notmatch 'StringConversions\\.cpp.*-fno-lto') {
+            if ($akCmake -notmatch 'StringConversions\.cpp.*-fno-lto') {
               $akCmake = $akCmake.Replace($akAnchor, $akPatch.Trim())
               [System.IO.File]::WriteAllText($akCmakePath, $akCmake, [System.Text.UTF8Encoding]::new($false))
             }
@@ -1560,10 +1560,10 @@ jobs:
             throw "Ninja rules are missing x86-64-v3 or contain an unexpected PCLMUL flag."
           }
           if ($optimization -eq "thinlto") {
-            if ($actualC -or $actualCxx -or $ninjaContent -match '(?i)sccache\\.exe') {
+            if ($actualC -or $actualCxx -or $ninjaContent -match '(?i)sccache\.exe') {
               throw "ThinLTO mode must not use sccache."
             }
-            if ($ninjaContent -notmatch '(?is)StringConversions\\.cpp.{0,4096}?/clang:-fno-lto') {
+            if ($ninjaContent -notmatch '(?is)StringConversions\.cpp.{0,4096}?/clang:-fno-lto') {
               throw "AK StringConversions.cpp must remain native for Windows export scanning."
             }
             if ($cacheValues["CMAKE_C_FLAGS"] -notmatch '(?i)-flto=thin' -or
