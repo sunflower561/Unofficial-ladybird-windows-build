@@ -1,5 +1,5 @@
 name: Ladybird Windows x64 Performance Experiments
-run-name: Ladybird Windows x64 Performance (${{ inputs.optimization || 'manual' }})
+run-name: Ladybird Windows x64 Performance (${{ inputs.optimization == 'pgo' && 'PGO' || inputs.optimization == 'thinlto' && 'ThinLTO' || inputs.optimization == 'baseline' && 'Baseline' || 'Manual' }})
 
 "on":
   workflow_dispatch:
@@ -1273,10 +1273,10 @@ jobs:
           }
 
           $verifiedOptimization = "${{ inputs.optimization }}"
-          if ($verifiedOptimization -eq "pgo") {
+          if ($verifiedOptimization -in @("pgo", "thinlto")) {
             if ($verifyWindows.cacheVariables.ContainsKey("CMAKE_C_COMPILER_LAUNCHER") -or
                 $verifyWindows.cacheVariables.ContainsKey("CMAKE_CXX_COMPILER_LAUNCHER")) {
-              throw "PGO mode must remove both C/C++ compiler launchers before instrumented compilation."
+              throw "$($verifiedOptimization) mode must remove both C/C++ compiler launchers."
             }
           }
           else {
@@ -1539,7 +1539,7 @@ jobs:
               throw "clang-cl PGO driver flags must not be passed directly to lld-link."
             }
           }
-          else {
+          elseif ($optimization -eq "baseline") {
             if ($actualC -ne $expectedSccache) {
               throw "C compiler launcher mismatch. Actual: $actualC"
             }
@@ -2929,7 +2929,7 @@ jobs:
       - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: "Ladybird-Windows-x64-Performance-${{ inputs.optimization }}"
+          name: "Ladybird-Windows-x64-Performance-${{ inputs.optimization == 'pgo' && 'PGO' || inputs.optimization == 'thinlto' && 'ThinLTO' || 'Baseline' }}"
           path: dist/
           if-no-files-found: error
           retention-days: 14
@@ -2946,7 +2946,7 @@ jobs:
       - name: Download verified build artifacts
         uses: actions/download-artifact@v4
         with:
-          name: "Ladybird-Windows-x64-Performance-${{ inputs.optimization }}"
+          name: "Ladybird-Windows-x64-Performance-${{ inputs.optimization == 'pgo' && 'PGO' || inputs.optimization == 'thinlto' && 'ThinLTO' || 'Baseline' }}"
           path: release-assets
 
       - name: Validate release assets
@@ -2966,18 +2966,23 @@ jobs:
           RUN_NUMBER: ${{ github.run_number }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           REPOSITORY: ${{ github.repository }}
-          TARGET_SHA: ${{ github.sha }}
         shell: bash
         run: |
           set -euo pipefail
+          case "$OPTIMIZATION" in
+            pgo) optimization_label="PGO" ;;
+            thinlto) optimization_label="ThinLTO" ;;
+            baseline) optimization_label="Baseline" ;;
+            *) echo "Unknown optimization mode: $OPTIMIZATION" >&2; exit 1 ;;
+          esac
           tag="ladybird-windows-${OPTIMIZATION}-${UPSTREAM_SHORT}-run-${RUN_NUMBER}-attempt-${RUN_ATTEMPT}"
-          title="Ladybird Windows x64 ${OPTIMIZATION} experiment"
+          title="Ladybird Windows x64 ${optimization_label} (Experimental)"
           notes="$(cat <<EOF
-          Experimental Windows x64 build; this is a prerelease, not an official Ladybird release.
+          Experimental Windows x64 ${optimization_label} build; this is a prerelease, not an official Ladybird release.
 
           Upstream repository: https://github.com/LadybirdBrowser/ladybird
           Upstream commit: ${UPSTREAM_SHA}
-          Optimization: ${OPTIMIZATION}
+          Optimization: ${optimization_label}
           Workflow run: https://github.com/${REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
           CPU target: x86-64-v3
           EOF
@@ -2986,7 +2991,6 @@ jobs:
             "release-assets/Ladybird Windows Setup.exe" \
             "release-assets/Ladybird Windows Portable.zip" \
             --repo "$REPOSITORY" \
-            --target "$TARGET_SHA" \
             --title "$title" \
             --notes "$notes" \
             --prerelease
