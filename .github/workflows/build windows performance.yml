@@ -1563,7 +1563,7 @@ jobs:
             if ($actualC -or $actualCxx -or $ninjaContent -match '(?i)sccache\\.exe') {
               throw "ThinLTO mode must not use sccache."
             }
-            if ($ninjaContent -notmatch '(?i)StringConversions\\.cpp.*?/clang:-fno-lto') {
+            if ($ninjaContent -notmatch '(?is)StringConversions\\.cpp.{0,4096}?/clang:-fno-lto') {
               throw "AK StringConversions.cpp must remain native for Windows export scanning."
             }
             if ($cacheValues["CMAKE_C_FLAGS"] -notmatch '(?i)-flto=thin' -or
