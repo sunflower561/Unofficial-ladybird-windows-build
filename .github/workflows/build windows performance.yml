@@ -1101,28 +1101,60 @@ jobs:
             $nmWrapperSource = @'
           using System;
           using System.Diagnostics;
+          using System.Text;
 
           public static class PgoNmFilter
           {
+              private static string Quote(string value)
+              {
+                  StringBuilder result = new StringBuilder("\"");
+                  int backslashes = 0;
+                  foreach (char ch in value)
+                  {
+                      if (ch == '\\')
+                      {
+                          backslashes++;
+                          continue;
+                      }
+                      if (ch == '"')
+                      {
+                          result.Append('\\', backslashes * 2 + 1);
+                          result.Append('"');
+                          backslashes = 0;
+                          continue;
+                      }
+                      result.Append('\\', backslashes);
+                      backslashes = 0;
+                      result.Append(ch);
+                  }
+                  result.Append('\\', backslashes * 2);
+                  result.Append('"');
+                  return result.ToString();
+              }
+
               public static int Main(string[] args)
               {
-                  var start = new ProcessStartInfo
+                  StringBuilder arguments = new StringBuilder();
+                  foreach (string arg in args)
                   {
-                      FileName = @"C:\Program Files\LLVM\bin\llvm-nm.exe",
-                      UseShellExecute = false,
-                      RedirectStandardOutput = true
-                  };
+                      if (arguments.Length > 0)
+                          arguments.Append(' ');
+                      arguments.Append(Quote(arg));
+                  }
 
-                  foreach (var arg in args)
-                      start.ArgumentList.Add(arg);
+                  ProcessStartInfo start = new ProcessStartInfo();
+                  start.FileName = @"C:\Program Files\LLVM\bin\llvm-nm.exe";
+                  start.Arguments = arguments.ToString();
+                  start.UseShellExecute = false;
+                  start.RedirectStandardOutput = true;
 
-                  using (var process = Process.Start(start))
+                  using (Process process = Process.Start(start))
                   {
                       string line;
                       while ((line = process.StandardOutput.ReadLine()) != null)
                       {
-                          if (line.Contains("__profc_", StringComparison.Ordinal) ||
-                              line.Contains("__profd_", StringComparison.Ordinal))
+                          if (line.IndexOf("__profc_", StringComparison.Ordinal) >= 0 ||
+                              line.IndexOf("__profd_", StringComparison.Ordinal) >= 0)
                               continue;
 
                           Console.WriteLine(line);
@@ -1136,10 +1168,22 @@ jobs:
           '@
 
             $nmWrapper = "C:\lb\tools\llvm-nm-pgo-filter.exe"
-            Add-Type -TypeDefinition $nmWrapperSource -Language CSharp -OutputAssembly $nmWrapper -OutputType ConsoleApplication
+            $nmWrapperSourcePath = "C:\lb\tools\llvm-nm-pgo-filter.cs"
+            $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 
-            if (-not (Test-Path $nmWrapper -PathType Leaf)) {
-              throw "PGO llvm-nm export-filter wrapper was not created."
+            if (-not (Test-Path $csc -PathType Leaf)) {
+              throw "Windows .NET Framework C# compiler is unavailable."
+            }
+
+            [System.IO.File]::WriteAllText(
+              $nmWrapperSourcePath,
+              $nmWrapperSource,
+              [System.Text.UTF8Encoding]::new($false)
+            )
+
+            & $csc /nologo /target:exe "/out:$nmWrapper" $nmWrapperSourcePath
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $nmWrapper -PathType Leaf)) {
+              throw "Compiling the PGO llvm-nm export-filter wrapper failed."
             }
 
             $windowsBase.cacheVariables["CMAKE_NM"] = "C:/lb/tools/llvm-nm-pgo-filter.exe"
@@ -1150,6 +1194,28 @@ jobs:
           }
 
           if ($optimization -eq "thinlto") {
+            # AK/StringConversions.cpp explicitly instantiates parse_number<T>.
+            # Keep this TU as native COFF so CMake's Windows auto-export scan
+            # includes the AK import needed by LibPlatformFeatures.dll.
+            $akCmakePath = "AK/CMakeLists.txt"
+            $akCmake = Get-Content $akCmakePath -Raw
+            $akAnchor = "ladybird_lib(AK ak)"
+            $akPatch = @'
+          ladybird_lib(AK ak)
+
+          if (WIN32)
+              set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/StringConversions.cpp" PROPERTIES COMPILE_OPTIONS "/clang:-fno-lto")
+          endif()
+          '@
+
+            if (-not $akCmake.Contains($akAnchor)) {
+              throw "AK CMake target insertion point was not found for ThinLTO export compatibility."
+            }
+            if ($akCmake -notmatch 'StringConversions\\.cpp.*-fno-lto') {
+              $akCmake = $akCmake.Replace($akAnchor, $akPatch.Trim())
+              [System.IO.File]::WriteAllText($akCmakePath, $akCmake, [System.Text.UTF8Encoding]::new($false))
+            }
+
             # clang-cl options belong on compile commands. CMake's MSVC-style
             # Ninja linker rule invokes lld-link directly, not the clang-cl
             # driver, so /clang: options must never be placed in linker flags.
@@ -1159,7 +1225,10 @@ jobs:
                 $windowsBase.cacheVariables[$key] = ($current + " /clang:-flto=thin").Trim()
               }
             }
-            Write-Host "ThinLTO enabled on C/C++ compilation; lld-link will consume the emitted LLVM bitcode."
+            # Do not reuse cached native/bitcode objects in the LTO experiment.
+            $windowsBase.cacheVariables.Remove("CMAKE_C_COMPILER_LAUNCHER")
+            $windowsBase.cacheVariables.Remove("CMAKE_CXX_COMPILER_LAUNCHER")
+            Write-Host "ThinLTO enabled; AK StringConversions exports remain native and sccache is disabled."
           }
           elseif ($optimization -eq "pgo") {
             # Instrumentation is emitted by clang-cl during compilation.
@@ -1491,6 +1560,12 @@ jobs:
             throw "Ninja rules are missing x86-64-v3 or contain an unexpected PCLMUL flag."
           }
           if ($optimization -eq "thinlto") {
+            if ($actualC -or $actualCxx -or $ninjaContent -match '(?i)sccache\\.exe') {
+              throw "ThinLTO mode must not use sccache."
+            }
+            if ($ninjaContent -notmatch '(?i)StringConversions\\.cpp.*?/clang:-fno-lto') {
+              throw "AK StringConversions.cpp must remain native for Windows export scanning."
+            }
             if ($cacheValues["CMAKE_C_FLAGS"] -notmatch '(?i)-flto=thin' -or
                 $cacheValues["CMAKE_CXX_FLAGS"] -notmatch '(?i)-flto=thin' -or
                 $ninjaContent -notmatch '(?i)flto=thin') {
