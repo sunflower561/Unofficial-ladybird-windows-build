@@ -40,7 +40,7 @@ runs:
   using: 'composite'
   steps:
     - name: Set Up Environment
-      uses: ./.github/actions/setup
+      uses: $/.github/actions/setup
       id: 'setup'
       with:
         os: ${{ inputs.os }}
@@ -113,7 +113,7 @@ runs:
 
     - name: Restore Caches
       if: ${{ inputs.use_caches == 'true' }}
-      uses: ./.github/actions/cache-restore
+      uses: $/.github/actions/cache-restore
       id: 'cache-restore'
       with:
         os: ${{ inputs.os }}
@@ -207,7 +207,7 @@ runs:
 
     - name: Save Caches
       if: ${{ inputs.use_caches == 'true' }}
-      uses: ./.github/actions/cache-save
+      uses: $/.github/actions/cache-save
       with:
         arch: ${{ inputs.arch }}
         ccache_path: ${{ steps.setup.outputs.ccache_path }}
