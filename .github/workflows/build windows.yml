@@ -83,7 +83,7 @@ jobs:
           rm ./*-source.tar.xz
 
       - name: Build
-        uses: ./.github/actions/build
+        uses: $/.github/actions/build
         with:
           os: 'Windows'
           arch: 'x86_64'
@@ -152,7 +152,7 @@ jobs:
           path: pgo
 
       - name: Build
-        uses: ./.github/actions/build
+        uses: $/.github/actions/build
         with:
           os: 'Windows'
           arch: 'x86_64'
