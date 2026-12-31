@@ -1,404 +1,206 @@
-name: Build Ladybird Windows x64
+name: Build Release
 
-"on":
+run-name: Build Release ${{ inputs.version }} from ${{ inputs.ref }}
+
+on:
   workflow_dispatch:
     inputs:
-      source:
-        description: "Ladybird source (branch / tag / SHA)"
+      version:
+        description: 'Version to build, such as 2026.46.0'
         required: true
-        default: "master"
         type: string
-      release:
-        description: "Publish GitHub Release"
+      ref:
+        description: 'Branch, tag or full commit hash to build'
         required: true
-        default: false
-        type: boolean
+        default: 'master'
+        type: string
 
-permissions:
-  contents: write
-
-concurrency:
-  group: ladybird-windows-x64
-  cancel-in-progress: false
+env:
+  # Pinned, so that a change to web-benchmarks does not change the profile of a release.
+  WEB_BENCHMARKS_REF: 'a800d045ba6a729af2d8f9693d9b6f5449d2b4af'
 
 jobs:
-  build:
-    name: Windows x64 Distribution (official upstream build)
-    runs-on: windows-2025
-    timeout-minutes: 360
+  Source:
+    name: Source
+    runs-on: ubuntu-latest
+
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
 
     steps:
-      - name: Initialize short-path build environment
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $directories = @(
-            "C:\lb",
-            "C:\lb\src",
-            "C:\lb\tmp",
-            "C:\lb\tools",
-            "C:\lb\cache",
-            "C:\lb\cache\cargo",
-            "C:\lb\cache\vcpkg",
-            "C:\lb\cache\sccache",
-            "C:\lb\stage",
-            "C:\lb\dist",
-            "C:\lb\downloads"
-          )
-
-          foreach ($directory in $directories) {
-            New-Item -ItemType Directory -Force -Path $directory | Out-Null
-          }
-
-          foreach ($directory in @(
-            "C:\lb\src",
-            "C:\lb\stage",
-            "C:\lb\dist",
-            "C:\lb\downloads"
-          )) {
-            if (Test-Path $directory) {
-              Remove-Item $directory -Recurse -Force
-            }
-            New-Item -ItemType Directory -Force -Path $directory | Out-Null
-          }
-
-          git config --global core.longpaths true
-
-          "TMP=C:\lb\tmp" >> $env:GITHUB_ENV
-          "TEMP=C:\lb\tmp" >> $env:GITHUB_ENV
-          "CCACHE_DISABLE=1" >> $env:GITHUB_ENV
-
-          Write-Host "Short-path environment initialized."
-
-      # ==========================================================
-      # 2. Fetch upstream source
-      # ==========================================================
-
-      - name: Download official merged Ladybird PR snapshot
-        id: upstream
-        shell: pwsh
-        env:
-          UPSTREAM_REF: ${{ github.event_name == 'schedule' && 'master' || inputs.source || 'master' }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $upstreamRepo = "LadybirdBrowser/ladybird"
-          $repo = "https://github.com/$upstreamRepo.git"
-          $requestedRef = $env:UPSTREAM_REF
-          $ref = $requestedRef
-          $sourceMode = "explicit-ref"
-          $cutoffBeijing = ""
-          $mergedPrNumber = ""
-          $mergedPrTitle = ""
-          $mergedAt = ""
-
-          if ([string]::IsNullOrWhiteSpace($requestedRef)) {
-            throw "Upstream ref cannot be empty."
-          }
-
-          # For master builds, select the latest officially merged master commit
-          # at or before 00:00 Beijing time on the current build date.
-          if ($requestedRef -eq "master") {
-            $chinaTimeZone = [TimeZoneInfo]::FindSystemTimeZoneById("China Standard Time")
-            $nowBeijing = [TimeZoneInfo]::ConvertTime(
-              [DateTimeOffset]::UtcNow,
-              $chinaTimeZone
-            )
-
-            $cutoffLocal = [DateTime]::SpecifyKind(
-              $nowBeijing.Date,
-              [DateTimeKind]::Unspecified
-            )
-
-            $cutoffUtc = [TimeZoneInfo]::ConvertTimeToUtc(
-              $cutoffLocal,
-              $chinaTimeZone
-            )
-
-            $cutoffBeijing = $cutoffLocal.ToString(
-              "yyyy-MM-dd HH:mm:ss",
-              [Globalization.CultureInfo]::InvariantCulture
-            )
-
-            $cutoffIso = $cutoffUtc.ToString(
-              "yyyy-MM-ddTHH:mm:ssZ",
-              [Globalization.CultureInfo]::InvariantCulture
-            )
-
-            $headers = @{
-              "User-Agent" = "Ladybird-Windows-Build"
-              "Accept" = "application/vnd.github+json"
-              "Authorization" = "Bearer $env:GH_TOKEN"
-              "X-GitHub-Api-Version" = "2022-11-28"
-            }
-
-            $encodedCutoff = [uri]::EscapeDataString($cutoffIso)
-            $commitsUri = "https://api.github.com/repos/$upstreamRepo/commits?sha=master&until=$encodedCutoff&per_page=1"
-
-            $commits = @(
-              Invoke-RestMethod -Uri $commitsUri -Headers $headers
-            )
-
-            if ($commits.Count -eq 0 -or -not $commits[0].sha) {
-              throw "No official master commit exists at or before the Beijing cutoff: $cutoffBeijing"
-            }
-
-            $candidateSha = $commits[0].sha
-            $candidateDate = $commits[0].commit.committer.date
-
-            # Verify that the selected master commit is associated with
-            # a PR that was actually merged into the official master branch
-            # no later than the cutoff. If not, fail closed instead of
-            # silently building an unverified direct commit.
-            $pullsUri = "https://api.github.com/repos/$upstreamRepo/commits/$candidateSha/pulls"
-            $associatedPulls = @(
-              Invoke-RestMethod -Uri $pullsUri -Headers $headers
-            )
-
-            $verifiedPr = $associatedPulls |
-              Where-Object {
-                $_.state -eq "closed" -and
-                $_.merged_at -and
-                $_.base.ref -eq "master" -and
-                ([DateTimeOffset]::Parse($_.merged_at) -le [DateTimeOffset]$cutoffUtc)
-              } |
-              Select-Object -First 1
-
-            if (-not $verifiedPr) {
-              throw "The latest master commit at the cutoff is not verifiably associated with an officially merged PR into master. Refusing to build an unverified commit. Candidate: $candidateSha"
-            }
-
-            $ref = $candidateSha
-            $sourceMode = "official-merged-pr-master-snapshot"
-            $mergedPrNumber = [string]$verifiedPr.number
-            $mergedPrTitle = ($verifiedPr.title -replace '[\r\n]+', ' ').Trim()
-            $mergedAt = $verifiedPr.merged_at
-
-            Write-Host "Source policy: official merged PRs on master only."
-            Write-Host "Beijing cutoff: $cutoffBeijing"
-            Write-Host "Cutoff UTC: $cutoffIso"
-            Write-Host "Selected master commit date: $candidateDate"
-            Write-Host "Verified merged PR: #$mergedPrNumber $mergedPrTitle"
-            Write-Host "PR merged at: $mergedAt"
-          }
-          else {
-            Write-Host "Custom ref requested; fetching the exact supplied branch, tag, or commit: $requestedRef"
-          }
-
-          git init C:\lb\src
-          if ($LASTEXITCODE -ne 0) {
-            throw "Git initialization failed."
-          }
-
-          git -C C:\lb\src remote add origin $repo
-          if ($LASTEXITCODE -ne 0) {
-            throw "Unable to configure upstream remote."
-          }
-
-          git -C C:\lb\src fetch --depth=1 origin $ref
-          if ($LASTEXITCODE -ne 0) {
-            throw "Unable to fetch upstream ref: $ref"
-          }
-
-          git -C C:\lb\src checkout --detach FETCH_HEAD
-          if ($LASTEXITCODE -ne 0) {
-            throw "Unable to checkout upstream ref."
-          }
-
-          $sha = (git -C C:\lb\src rev-parse HEAD).Trim()
-          if ($LASTEXITCODE -ne 0) {
-            throw "Unable to determine upstream commit."
-          }
-
-          if ($requestedRef -eq "master" -and $sha -ne $ref) {
-            throw "Checked-out SHA does not match the verified merged-PR snapshot."
-          }
-
-          $short = $sha.Substring(0, 12)
-
-          $vcpkgFiles = @(
-            "C:\lb\src\vcpkg.json",
-            "C:\lb\src\vcpkg-configuration.json"
-          )
-
-          $vcpkgHashInput = ""
-
-          foreach ($file in $vcpkgFiles) {
-            if (Test-Path $file) {
-              $vcpkgHashInput += (
-                Get-FileHash $file -Algorithm SHA512
-              ).Hash
-            }
-          }
-
-          if ([string]::IsNullOrEmpty($vcpkgHashInput)) {
-            throw "Unable to calculate vcpkg manifest hash."
-          }
-
-          $vcpkgHash = [System.Convert]::ToHexString(
-            [System.Security.Cryptography.SHA512]::HashData(
-              [System.Text.Encoding]::UTF8.GetBytes($vcpkgHashInput)
-            )
-          ).Substring(0, 20)
-
-          $cargoLocks = @(
-            Get-ChildItem C:\lb\src `
-              -Filter Cargo.lock `
-              -File `
-              -Recurse `
-              -ErrorAction SilentlyContinue
-          )
-
-          $cargoHashInput = ""
-
-          foreach ($lock in $cargoLocks) {
-            $cargoHashInput += (
-              Get-FileHash $lock.FullName -Algorithm SHA512
-            ).Hash
-          }
-
-          if ([string]::IsNullOrEmpty($cargoHashInput)) {
-            $cargoHashInput = $sha
-          }
-
-          $cargoHash = [System.Convert]::ToHexString(
-            [System.Security.Cryptography.SHA512]::HashData(
-              [System.Text.Encoding]::UTF8.GetBytes($cargoHashInput)
-            )
-          ).Substring(0, 20)
-
-          "sha=$sha" >> $env:GITHUB_OUTPUT
-          "short=$short" >> $env:GITHUB_OUTPUT
-          "ref=$requestedRef" >> $env:GITHUB_OUTPUT
-          "source_mode=$sourceMode" >> $env:GITHUB_OUTPUT
-          "cutoff_beijing=$cutoffBeijing" >> $env:GITHUB_OUTPUT
-          "merged_pr_number=$mergedPrNumber" >> $env:GITHUB_OUTPUT
-          "merged_pr_title=$mergedPrTitle" >> $env:GITHUB_OUTPUT
-          "merged_at=$mergedAt" >> $env:GITHUB_OUTPUT
-          "vcpkg_hash=$vcpkgHash" >> $env:GITHUB_OUTPUT
-          "cargo_hash=$cargoHash" >> $env:GITHUB_OUTPUT
-
-          Write-Host "Requested ref: $requestedRef"
-          Write-Host "Resolved ref: $ref"
-          Write-Host "Upstream SHA: $sha"
-          Write-Host "Source mode: $sourceMode"
-          Write-Host "vcpkg hash: $vcpkgHash"
-          Write-Host "Cargo hash: $cargoHash"
-
-      # ==========================================================
-      # 3. Build environment
-      # ==========================================================
-
-      - name: Check out the resolved upstream source
-        uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
-          repository: LadybirdBrowser/ladybird
-          ref: ${{ steps.upstream.outputs.sha }}
-          fetch-depth: 1
-          clean: true
+          ref: ${{ inputs.ref }}
 
-      - name: Build with the official Ladybird action
+      - name: Package
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          name="ladybird${RELEASE_VERSION:+-${RELEASE_VERSION}}"
+          git archive --prefix= --add-virtual-file="${name}/REVISION:$(git rev-parse HEAD)" --prefix="${name}/" \\
+            --output="${name}-source.tar" HEAD
+          xz -9 -T2 --block-size=110MiB "${name}-source.tar"
+
+      - name: Attest
+        if: ${{ inputs.version != '' }}
+        uses: actions/attest@v4.2.2
+        with:
+          subject-path: '*-source.tar.xz'
+
+      - name: Upload
+        id: upload
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          path: '*-source.tar.xz'
+          archive: false
+          if-no-files-found: error
+
+  Profile-Windows-x86_64:
+    name: Profile, Windows, x86_64
+    needs: Source
+    runs-on: windows-2025
+
+    permissions:
+      contents: read
+
+    steps: &profile_steps
+      - name: Download the source
+        uses: actions/download-artifact@v8.0.2
+        with:
+          artifact-ids: ${{ needs.Source.outputs.artifact-id }}
+
+      - name: Unpack the source
+        shell: bash
+        run: |
+          tar -xf ./*-source.tar.xz --strip-components=1
+          rm ./*-source.tar.xz
+
+      - name: Build
         uses: ./.github/actions/build
         with:
-          os: Windows
-          arch: x86_64
-          toolchain: ClangCL
-          build_preset: Distribution
-          use_caches: true
+          os: 'Windows'
+          arch: 'x86_64'
+          toolchain: 'ClangCL'
+          build_preset: 'Distribution'
+          use_caches: false
+          pgo_generate: true
 
-      - name: Package using the official CPack configuration
-        working-directory: ${{ github.workspace }}/Build
-        shell: pwsh
+      - name: Check out web-benchmarks
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: LadybirdBrowser/web-benchmarks
+          ref: ${{ env.WEB_BENCHMARKS_REF }}
+          path: web-benchmarks
+
+      - name: Record the profile
+        shell: bash
         run: |
-          $ErrorActionPreference = "Stop"
-          cpack -G "ZIP" -B packages -D "CPACK_COMPONENTS_ALL=ladybird_Runtime;ladybird_Symbols" -D CPACK_COMPONENT_INCLUDE_TOPLEVEL_DIRECTORY=ON
-          if ($LASTEXITCODE -ne 0) {
-            throw "Official CPack ZIP packaging failed."
-          }
+          python=python
+          scripts=Scripts
+          executable="${GITHUB_WORKSPACE}/Build/bin/ladybird.exe"
+          llvm_profdata="llvm-profdata"
 
-          $packages = @(Get-ChildItem "packages/ladybird-*.zip" -File | Where-Object { $_.Name -notlike "ladybird-symbols-*" })
-          if ($packages.Count -ne 1) {
-            Get-ChildItem packages -File | ForEach-Object { Write-Host $_.Name }
-            throw "Expected exactly one official Ladybird runtime ZIP, found $($packages.Count)."
-          }
+          "${python}" -m venv "${RUNNER_TEMP}/web-benchmarks-venv"
+          venv_python="${RUNNER_TEMP}/web-benchmarks-venv/${scripts}/python"
+          "${venv_python}" -m pip install -r web-benchmarks/requirements.txt
 
-          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE/dist" | Out-Null
-          Copy-Item $packages[0].FullName "$env:GITHUB_WORKSPACE/dist/Ladybird Windows Portable.zip" -Force
-          Write-Host "Packaged official runtime: $($packages[0].Name)"
+          "${venv_python}" Meta/record-pgo-profile.py --executable "${executable}" --web-benchmarks web-benchmarks \\
+            --llvm-profdata "${llvm_profdata}" --output pgo/ladybird.profdata --work-dir "${RUNNER_TEMP}/pgo-training"
+
+      - name: Upload the profile
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: pgo-profile-Windows-x86_64
+          path: pgo/ladybird.profdata
+          if-no-files-found: error
+          retention-days: 7
+
+  Build-Windows-x86_64:
+    name: Windows, x86_64, Distribution, ClangCL
+    needs: [Source, Profile-Windows-x86_64]
+    runs-on: windows-2025
+
+    permissions: &release_permissions
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+
+    steps: &build_steps
+      - name: Download the source
+        uses: actions/download-artifact@v8.0.2
+        with:
+          artifact-ids: ${{ needs.Source.outputs.artifact-id }}
+
+      - name: Unpack the source
+        shell: bash
+        run: |
+          tar -xf ./*-source.tar.xz --strip-components=1
+          rm ./*-source.tar.xz
+
+      - name: Download the profile
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: pgo-profile-Windows-x86_64
+          path: pgo
+
+      - name: Build
+        uses: ./.github/actions/build
+        with:
+          os: 'Windows'
+          arch: 'x86_64'
+          toolchain: 'ClangCL'
+          build_preset: 'Distribution'
+          version: ${{ inputs.version }}
+          use_caches: false
+          pgo_profile: 'pgo/ladybird.profdata'
+
+      - name: Package
+        working-directory: ${{ github.workspace }}/Build
+        shell: bash
+        run: |
+          cpack -G "ZIP" -B packages -D CPACK_COMPONENTS_ALL="ladybird_Runtime;ladybird_Symbols" \\
+            -D CPACK_COMPONENT_INCLUDE_TOPLEVEL_DIRECTORY=ON
+
+      - name: Attest
+        if: ${{ inputs.version != '' }}
+        uses: actions/attest@v4.2.2
+        with:
+          subject-path: |
+            Build/packages/*.zip
+
+      - name: Upload
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          path: |
+            Build/packages/ladybird-*.zip
+            !Build/packages/ladybird-symbols-*
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload debug symbols
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          path: |
+            Build/packages/ladybird-symbols-*.zip
+          archive: false
+          if-no-files-found: error
 
       - name: Test
         working-directory: ${{ github.workspace }}
-        shell: pwsh
         run: ctest --parallel --output-on-failure --test-dir Build --timeout 1800
 
-      - name: Verify official package
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $package = "dist/Ladybird Windows Portable.zip"
-          if (-not (Test-Path $package) -or (Get-Item $package).Length -le 0) {
-            throw "Official portable package is missing or empty."
-          }
-          Write-Host "Verified $package ($((Get-Item $package).Length) bytes)."
-
-      - name: Upload Windows build artifact
+      - name: Upload LibWeb Test Artifacts
+        if: ${{ failure() }}
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: Ladybird-Windows-x64
-          path: "dist/Ladybird Windows Portable.zip"
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Publish GitHub Release
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.release }}
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          $sha = "${{ steps.upstream.outputs.sha }}"
-          $short = "${{ steps.upstream.outputs.short }}"
-          if ($sha -notmatch '^[0-9a-fA-F]{40}$') {
-            throw "Invalid upstream commit SHA: $sha"
-          }
-
-          $upstreamRelease = Invoke-RestMethod -Uri "https://api.github.com/repos/LadybirdBrowser/ladybird/releases/latest" -Headers @{
-            Accept = "application/vnd.github+json"
-            "X-GitHub-Api-Version" = "2022-11-28"
-          }
-          $upstreamVersion = [string]$upstreamRelease.tag_name
-          if ($upstreamVersion -notmatch '^\d{4}\.\d+\.\d+$') {
-            throw "Unexpected upstream Ladybird release version: $upstreamVersion"
-          }
-
-          $sourceRef = "${{ steps.upstream.outputs.ref }}"
-          $tag = if ($sourceRef -eq "master") { "ladybird-master" } else { "ladybird-$short" }
-          $title = "Ladybird Windows x64 $upstreamVersion"
-          $notes = @"
-          Official Ladybird Windows x64 Distribution build ($upstreamVersion).
-
-          Official upstream release: [$upstreamVersion]($($upstreamRelease.html_url))
-
-          Upstream source commit: [LadybirdBrowser/ladybird@$short](https://github.com/LadybirdBrowser/ladybird/commit/$sha)
-          "@
-          $portable = "dist/Ladybird Windows Portable.zip"
-          if (-not (Test-Path $portable)) {
-            throw "Release asset missing: $portable"
-          }
-
-          gh release view $tag --repo "$env:GITHUB_REPOSITORY" *> $null
-          $releaseExists = ($LASTEXITCODE -eq 0)
-          if ($releaseExists) {
-            gh release upload $tag $portable --repo "$env:GITHUB_REPOSITORY" --clobber
-            if ($LASTEXITCODE -ne 0) { throw "Uploading to existing GitHub Release failed." }
-            gh release edit $tag --repo "$env:GITHUB_REPOSITORY" --title "$title" --notes "$notes"
-          } else {
-            gh release create $tag $portable --repo "$env:GITHUB_REPOSITORY" --title "$title" --notes "$notes"
-          }
-          if ($LASTEXITCODE -ne 0) {
-            throw "GitHub Release publish/update failed."
-          }
-          Write-Host "Published/updated release: $tag"
-          Write-Host "Upstream commit: $sha"
+          name: libweb-test-artifacts-Windows-x86_64-Distribution
+          path: Build/Tests/LibWeb/test-web/test-dumps/
+          retention-days: 0
+          if-no-files-found: ignore
