@@ -216,19 +216,19 @@ jobs:
         uses: actions/attest@v4.2.2
         with:
           subject-path: |
-            Build/packages/*-third-party-sources.tar
-            Build/packages/*.AppImage
-            Build/packages/*.deb
-            Build/packages/*.rpm
-            Build/packages/*.tar.xz
-            Build/packages/*.zip
+            ${{ env.LADYBIRD_WORKSPACE }}/Build/packages/*-third-party-sources.tar
+            ${{ env.LADYBIRD_WORKSPACE }}/Build/packages/*.AppImage
+            ${{ env.LADYBIRD_WORKSPACE }}/Build/packages/*.deb
+            ${{ env.LADYBIRD_WORKSPACE }}/Build/packages/*.rpm
+            ${{ env.LADYBIRD_WORKSPACE }}/Build/packages/*.tar.xz
+            ${{ env.LADYBIRD_WORKSPACE }}/Build/packages/*.zip
 
       - name: Upload
         uses: actions/upload-artifact@v7.0.2
         with:
           path: |
-            Build/packages/ladybird-*.zip
-            !Build/packages/ladybird-symbols-*
+            ${{ env.LADYBIRD_WORKSPACE }}/Build/packages/ladybird-*.zip
+            !${{ env.LADYBIRD_WORKSPACE }}/Build/packages/ladybird-symbols-*
           archive: false
           if-no-files-found: error
 
@@ -236,7 +236,7 @@ jobs:
         uses: actions/upload-artifact@v7.0.2
         with:
           path: |
-            Build/packages/ladybird-symbols-*.zip
+            ${{ env.LADYBIRD_WORKSPACE }}/Build/packages/ladybird-symbols-*.zip
           archive: false
           if-no-files-found: error
 
@@ -244,7 +244,7 @@ jobs:
         if: ${{ inputs.version != '' }}
         uses: actions/upload-artifact@v7.0.2
         with:
-          path: Build/packages/ladybird-*-third-party-sources.tar
+          path: ${{ env.LADYBIRD_WORKSPACE }}/Build/packages/ladybird-*-third-party-sources.tar
           archive: false
           if-no-files-found: error
 
