@@ -82,6 +82,10 @@ jobs:
           tar -xf ./*-source.tar.xz --strip-components=1
           rm ./*-source.tar.xz
 
+      - name: Install unzip for the upstream Windows setup action
+        shell: pwsh
+        run: choco install unzip --version=6.0.0.20250209 --yes --no-progress
+
       - name: Build
         uses: $/.github/actions/build
         with:
@@ -150,6 +154,10 @@ jobs:
         with:
           name: pgo-profile-Windows-x86_64
           path: pgo
+
+      - name: Install unzip for the upstream Windows setup action
+        shell: pwsh
+        run: choco install unzip --version=6.0.0.20250209 --yes --no-progress
 
       - name: Build
         uses: $/.github/actions/build
