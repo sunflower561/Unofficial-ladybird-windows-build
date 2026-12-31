@@ -26,6 +26,7 @@ jobs:
 
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      source-sha: ${{ steps.source.outputs.sha }}
 
     permissions:
       contents: read
@@ -38,6 +39,11 @@ jobs:
         with:
           repository: LadybirdBrowser/ladybird
           ref: ${{ inputs.ref }}
+
+      - name: Record upstream source revision
+        id: source
+        shell: bash
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Package
         env:
@@ -265,7 +271,7 @@ jobs:
           if-no-files-found: ignore
   Publish-Windows-x86_64:
     name: Publish Windows x64 Release
-    needs: Build-Windows-x86_64
+    needs: [Source, Build-Windows-x86_64]
     if: ${{ inputs.version != '' }}
     runs-on: ubuntu-latest
 
@@ -295,7 +301,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_VERSION: ${{ inputs.version }}
-          SOURCE_REF: ${{ inputs.ref }}
+          SOURCE_REF: ${{ needs.Source.outputs.source-sha }}
         shell: bash
         run: |
           set -euo pipefail
@@ -304,7 +310,7 @@ jobs:
               --repo "$GITHUB_REPOSITORY" \
               --target "$SOURCE_REF" \
               --title "Ladybird Windows x64 $RELEASE_VERSION" \
-              --notes "Ladybird Windows x64 build from upstream ref $SOURCE_REF."
+              --notes "PGO-optimized Ladybird Windows x64 build from upstream commit $SOURCE_REF. Profile generated with the upstream Web Benchmarks workflow."
           fi
 
           shopt -s nullglob
