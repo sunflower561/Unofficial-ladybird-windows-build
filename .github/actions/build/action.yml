@@ -129,7 +129,7 @@ runs:
       if: ${{ inputs.use_caches == 'true' && inputs.os != 'Windows' }}
       uses: actions/cache/restore@v6.1.0
       with:
-        path: ${{ github.workspace }}/Build/caches/WasmSpecTests
+        path: ${{ env.LADYBIRD_WORKSPACE }}/Build/caches/WasmSpecTests
         key: wasm-spec-test-suite | ${{ hashFiles('Meta/CMake/wasm_spec_tests.cmake') }}
 
     - name: Set dynamic environment variables
@@ -142,7 +142,7 @@ runs:
 
     - name: Create Build Environment
       if: ${{ inputs.os != 'Windows' && inputs.build_preset != 'Fuzzers' }}
-      working-directory: ${{ github.workspace }}
+      working-directory: ${{ env.LADYBIRD_WORKSPACE }}
       shell: bash
       env:
         RELEASE_VERSION: ${{ inputs.version }}
@@ -156,7 +156,7 @@ runs:
 
     - name: Create Build Environment (Windows)
       if: ${{ inputs.os == 'Windows' }}
-      working-directory: ${{ github.workspace }}
+      working-directory: ${{ env.LADYBIRD_WORKSPACE }}
       shell: pwsh
       env:
         RELEASE_VERSION: ${{ inputs.version }}
@@ -176,7 +176,7 @@ runs:
 
     - name: Create Build Environment (Fuzzers)
       if: ${{ inputs.build_preset == 'Fuzzers' }}
-      working-directory: ${{ github.workspace }}
+      working-directory: ${{ env.LADYBIRD_WORKSPACE }}
       shell: bash
       run: |
         cmake --preset ${{ inputs.build_preset }} -B Build \
@@ -188,21 +188,21 @@ runs:
     # === BUILD ===
 
     - name: Build
-      working-directory: ${{ github.workspace }}/Build
+      working-directory: ${{ env.LADYBIRD_WORKSPACE }}/Build
       shell: bash
       run: cmake --build . ${{ inputs.pgo_generate == 'true' && '--target ladybird' || '' }}
 
     - name: Install
       if: ${{ inputs.pgo_generate != 'true' }}
-      working-directory: ${{ github.workspace }}/Build
+      working-directory: ${{ env.LADYBIRD_WORKSPACE }}/Build
       shell: bash
-      run: cmake --install . --strip --prefix "${{ github.workspace }}/Install"
+      run: cmake --install . --strip --prefix "${{ env.LADYBIRD_WORKSPACE }}/Install"
 
     - name: Save the WebAssembly spec test suite
       if: ${{ github.ref == 'refs/heads/master' && inputs.use_caches == 'true' && inputs.os != 'Windows' && steps.wasm-spec-tests-cache.outputs.cache-hit != 'true' }}
       uses: actions/cache/save@v6.1.0
       with:
-        path: ${{ github.workspace }}/Build/caches/WasmSpecTests
+        path: ${{ env.LADYBIRD_WORKSPACE }}/Build/caches/WasmSpecTests
         key: ${{ steps.wasm-spec-tests-cache.outputs.cache-primary-key }}
 
     - name: Save Caches
