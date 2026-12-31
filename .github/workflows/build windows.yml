@@ -36,6 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          repository: LadybirdBrowser/ladybird
           ref: ${{ inputs.ref }}
 
       - name: Package
