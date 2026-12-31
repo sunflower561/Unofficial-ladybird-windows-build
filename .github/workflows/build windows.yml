@@ -44,7 +44,7 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
           name="ladybird${RELEASE_VERSION:+-${RELEASE_VERSION}}"
-          git archive --prefix= --add-virtual-file="${name}/REVISION:$(git rev-parse HEAD)" --prefix="${name}/" \\
+          git archive --prefix= --add-virtual-file="${name}/REVISION:$(git rev-parse HEAD)" --prefix="${name}/" \
             --output="${name}-source.tar" HEAD
           xz -9 -T2 --block-size=110MiB "${name}-source.tar"
 
@@ -111,7 +111,7 @@ jobs:
           venv_python="${RUNNER_TEMP}/web-benchmarks-venv/${scripts}/python"
           "${venv_python}" -m pip install -r web-benchmarks/requirements.txt
 
-          "${venv_python}" Meta/record-pgo-profile.py --executable "${executable}" --web-benchmarks web-benchmarks \\
+          "${venv_python}" Meta/record-pgo-profile.py --executable "${executable}" --web-benchmarks web-benchmarks \
             --llvm-profdata "${llvm_profdata}" --output pgo/ladybird.profdata --work-dir "${RUNNER_TEMP}/pgo-training"
 
       - name: Upload the profile
@@ -166,7 +166,7 @@ jobs:
         working-directory: ${{ github.workspace }}/Build
         shell: bash
         run: |
-          cpack -G "ZIP" -B packages -D CPACK_COMPONENTS_ALL="ladybird_Runtime;ladybird_Symbols" \\
+          cpack -G "ZIP" -B packages -D CPACK_COMPONENTS_ALL="ladybird_Runtime;ladybird_Symbols" \
             -D CPACK_COMPONENT_INCLUDE_TOPLEVEL_DIRECTORY=ON
 
       - name: Attest
