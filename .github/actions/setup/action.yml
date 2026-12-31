@@ -51,7 +51,7 @@ runs:
         echo "SCCACHE_DIR=${SHORT_WORKSPACE}/.sccache" >> "$GITHUB_ENV"
         echo "SCCACHE_CACHE_SIZE=2G" >> "$GITHUB_ENV"
         echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
-        echo "sccache_path=${GITHUB_WORKSPACE}/.sccache" >> "$GITHUB_OUTPUT"
+        echo "sccache_path=${SHORT_WORKSPACE}/.sccache" >> "$GITHUB_OUTPUT"
         echo "vcpkg_cache_path=${SHORT_WORKSPACE}/Build/caches/vcpkg-binary-cache" >> "$GITHUB_OUTPUT"
         echo "GIT_CONFIG_GLOBAL=${RUNNER_TEMP}/gitconfig" >> "$GITHUB_ENV"
         git config --file "${RUNNER_TEMP}/gitconfig" --add safe.directory "${SHORT_WORKSPACE}"
@@ -236,7 +236,9 @@ runs:
       if: ${{ inputs.type == 'build' && inputs.os != 'Linux' }}
       working-directory: ${{ env.LADYBIRD_WORKSPACE }}
       shell: bash
-      run: echo "${GITHUB_WORKSPACE}/wasm-tools" >> "$GITHUB_PATH"
+      run: |
+        SHORT_WORKSPACE="${LADYBIRD_WORKSPACE//\\//}"
+        echo "${SHORT_WORKSPACE}/wasm-tools" >> "$GITHUB_PATH"
 
     - name: 'Restore cargo registry'
       id: 'cargo-registry'
