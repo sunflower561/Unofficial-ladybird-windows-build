@@ -66,6 +66,8 @@ jobs:
     name: Profile, Windows, x86_64
     needs: Source
     runs-on: windows-2025
+    env:
+      LADYBIRD_WORKSPACE: 'D:\lb\s'
 
     permissions:
       contents: read
@@ -76,15 +78,18 @@ jobs:
         with:
           artifact-ids: ${{ needs.Source.outputs.artifact-id }}
 
-      - name: Unpack the source
-        shell: bash
-        run: |
-          tar -xf ./*-source.tar.xz --strip-components=1
-          rm ./*-source.tar.xz
-
-      - name: Install unzip for the upstream Windows setup action
+      - name: Unpack the source into the short workspace
         shell: pwsh
-        run: choco install unzip --version=6.0.0.20250209 --yes --no-progress
+        run: |
+          $short = $env:LADYBIRD_WORKSPACE
+          Remove-Item -LiteralPath $short -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $short -Force | Out-Null
+          $archive = Get-ChildItem -File -Filter '*-source.tar.xz' | Select-Object -First 1
+          if (-not $archive) { throw 'Source archive was not downloaded.' }
+          tar -xf $archive.FullName -C $short --strip-components=1
+          if ($LASTEXITCODE -ne 0) { throw "Source extraction failed: $LASTEXITCODE" }
+          Remove-Item -LiteralPath $archive.FullName -Force
+
 
       - name: Build
         uses: $/.github/actions/build
@@ -104,25 +109,28 @@ jobs:
           path: web-benchmarks
 
       - name: Record the profile
+        working-directory: ${{ env.LADYBIRD_WORKSPACE }}
         shell: bash
         run: |
+          short_workspace="${LADYBIRD_WORKSPACE//\\//}"
           python=python
           scripts=Scripts
-          executable="${GITHUB_WORKSPACE}/Build/bin/ladybird.exe"
+          executable="${short_workspace}/Build/bin/ladybird.exe"
           llvm_profdata="llvm-profdata"
 
+          mkdir -p pgo
           "${python}" -m venv "${RUNNER_TEMP}/web-benchmarks-venv"
           venv_python="${RUNNER_TEMP}/web-benchmarks-venv/${scripts}/python"
-          "${venv_python}" -m pip install -r web-benchmarks/requirements.txt
+          "${venv_python}" -m pip install -r "${GITHUB_WORKSPACE}/web-benchmarks/requirements.txt"
 
-          "${venv_python}" Meta/record-pgo-profile.py --executable "${executable}" --web-benchmarks web-benchmarks \
+          "${venv_python}" Meta/record-pgo-profile.py --executable "${executable}" --web-benchmarks "${GITHUB_WORKSPACE}/web-benchmarks" \
             --llvm-profdata "${llvm_profdata}" --output pgo/ladybird.profdata --work-dir "${RUNNER_TEMP}/pgo-training"
 
       - name: Upload the profile
         uses: actions/upload-artifact@v7.0.2
         with:
           name: pgo-profile-Windows-x86_64
-          path: pgo/ladybird.profdata
+          path: ${{ env.LADYBIRD_WORKSPACE }}/pgo/ladybird.profdata
           if-no-files-found: error
           retention-days: 7
 
@@ -130,6 +138,8 @@ jobs:
     name: Windows, x86_64, Distribution, ClangCL
     needs: [Source, Profile-Windows-x86_64]
     runs-on: windows-2025
+    env:
+      LADYBIRD_WORKSPACE: 'D:\lb\s'
 
     permissions: &release_permissions
       contents: read
@@ -143,11 +153,17 @@ jobs:
         with:
           artifact-ids: ${{ needs.Source.outputs.artifact-id }}
 
-      - name: Unpack the source
-        shell: bash
+      - name: Unpack the source into the short workspace
+        shell: pwsh
         run: |
-          tar -xf ./*-source.tar.xz --strip-components=1
-          rm ./*-source.tar.xz
+          $short = $env:LADYBIRD_WORKSPACE
+          Remove-Item -LiteralPath $short -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $short -Force | Out-Null
+          $archive = Get-ChildItem -File -Filter '*-source.tar.xz' | Select-Object -First 1
+          if (-not $archive) { throw 'Source archive was not downloaded.' }
+          tar -xf $archive.FullName -C $short --strip-components=1
+          if ($LASTEXITCODE -ne 0) { throw "Source extraction failed: $LASTEXITCODE" }
+          Remove-Item -LiteralPath $archive.FullName -Force
 
       - name: Download the profile
         uses: actions/download-artifact@v8.0.2
@@ -155,9 +171,13 @@ jobs:
           name: pgo-profile-Windows-x86_64
           path: pgo
 
-      - name: Install unzip for the upstream Windows setup action
+      - name: Move the profile into the short workspace
         shell: pwsh
-        run: choco install unzip --version=6.0.0.20250209 --yes --no-progress
+        run: |
+          $profileDirectory = Join-Path $env:LADYBIRD_WORKSPACE 'pgo'
+          New-Item -ItemType Directory -Path $profileDirectory -Force | Out-Null
+          Copy-Item -LiteralPath "$env:GITHUB_WORKSPACE\pgo\ladybird.profdata" -Destination "$profileDirectory\ladybird.profdata" -Force
+
 
       - name: Build
         uses: $/.github/actions/build
@@ -168,10 +188,10 @@ jobs:
           build_preset: 'Distribution'
           version: ${{ inputs.version }}
           use_caches: false
-          pgo_profile: 'pgo/ladybird.profdata'
+          pgo_profile: '${{ env.LADYBIRD_WORKSPACE }}/pgo/ladybird.profdata'
 
       - name: Package
-        working-directory: ${{ github.workspace }}/Build
+        working-directory: ${{ env.LADYBIRD_WORKSPACE }}/Build
         shell: bash
         run: |
           cpack -G "ZIP" -B packages -D CPACK_COMPONENTS_ALL="ladybird_Runtime;ladybird_Symbols" \
@@ -180,7 +200,7 @@ jobs:
       # release-tools publishes the source archive of every LGPL port at the address that LICENSES.txt names.
       - name: Package the source code of the LGPL libraries
         if: ${{ inputs.version != '' }}
-        working-directory: ${{ github.workspace }}/Build
+        working-directory: ${{ env.LADYBIRD_WORKSPACE }}/Build
         shell: bash
         env:
           RELEASE_VERSION: ${{ inputs.version }}
@@ -229,7 +249,7 @@ jobs:
           if-no-files-found: error
 
       - name: Test
-        working-directory: ${{ github.workspace }}
+        working-directory: ${{ env.LADYBIRD_WORKSPACE }}
         run: ctest --parallel --output-on-failure --test-dir Build --timeout 1800
 
       - name: Upload LibWeb Test Artifacts
@@ -237,6 +257,6 @@ jobs:
         uses: actions/upload-artifact@v7.0.2
         with:
           name: libweb-test-artifacts-Windows-x86_64-Distribution
-          path: Build/Tests/LibWeb/test-web/test-dumps/
+          path: ${{ env.LADYBIRD_WORKSPACE }}/Build/Tests/LibWeb/test-web/test-dumps/
           retention-days: 0
           if-no-files-found: ignore
