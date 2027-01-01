@@ -197,7 +197,8 @@ jobs:
           pgo_profile: '${{ env.LADYBIRD_WORKSPACE }}/pgo/ladybird.profdata'
 
       - name: Check Windows media dependencies
-        run: python "${{ env.LADYBIRD_WORKSPACE }}/Meta/check-windows-imports.py" "${{ env.LADYBIRD_WORKSPACE }}/Install/bin"
+        working-directory: ${{ env.LADYBIRD_WORKSPACE }}
+        run: python Meta/check-windows-imports.py Install/bin
 
       - name: Package
         working-directory: ${{ env.LADYBIRD_WORKSPACE }}/Build
