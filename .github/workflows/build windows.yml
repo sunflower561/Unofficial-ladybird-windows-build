@@ -196,6 +196,9 @@ jobs:
           use_caches: false
           pgo_profile: '${{ env.LADYBIRD_WORKSPACE }}/pgo/ladybird.profdata'
 
+      - name: Check Windows media dependencies
+        run: python "${{ env.LADYBIRD_WORKSPACE }}/Meta/check-windows-imports.py" "${{ env.LADYBIRD_WORKSPACE }}/Install/bin"
+
       - name: Package
         working-directory: ${{ env.LADYBIRD_WORKSPACE }}/Build
         shell: bash
@@ -279,6 +282,29 @@ jobs:
       contents: write
 
     steps:
+      - name: Check out the release repository
+        uses: actions/checkout@v7.0.1
+
+      - name: Create the upstream source tag in this repository
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          SOURCE_REF: ${{ needs.Source.outputs.source-sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          existing_tag="$(git ls-remote --refs origin "refs/tags/${RELEASE_VERSION}" | awk '{print $1}')"
+          if [[ -n "${existing_tag}" ]]; then
+            if [[ "${existing_tag}" != "${SOURCE_REF}" ]]; then
+              echo "Tag ${RELEASE_VERSION} already exists at ${existing_tag}, expected ${SOURCE_REF}." >&2
+              exit 1
+            fi
+          else
+            git fetch --no-tags https://github.com/LadybirdBrowser/ladybird.git "${SOURCE_REF}"
+            git tag "${RELEASE_VERSION}" FETCH_HEAD
+            git push origin "refs/tags/${RELEASE_VERSION}"
+          fi
+
       - name: Download Windows runtime package
         uses: actions/download-artifact@v8.0.2
         with:
@@ -308,7 +334,7 @@ jobs:
           if ! gh release view "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$RELEASE_VERSION" \
               --repo "$GITHUB_REPOSITORY" \
-              --target "$SOURCE_REF" \
+              --verify-tag \
               --title "Ladybird Windows x64 $RELEASE_VERSION" \
               --notes "PGO-optimized Ladybird Windows x64 build from upstream commit $SOURCE_REF. Profile generated with the upstream Web Benchmarks workflow."
           fi
