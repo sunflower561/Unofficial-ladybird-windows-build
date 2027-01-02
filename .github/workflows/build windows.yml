@@ -316,14 +316,13 @@ jobs:
               --notes "PGO-optimized Ladybird Windows x64 build from upstream commit $SOURCE_REF. Profile generated with the upstream Web Benchmarks workflow."
           fi
 
-          shopt -s nullglob
-          assets=(
-            release-assets/packages/*
-            release-assets/third-party-sources/*
-          )
+          mapfile -d '' assets < <(find release-assets -type f -print0 | sort -z)
           if (( ${#assets[@]} == 0 )); then
-            echo 'No release assets were downloaded.' >&2
+            echo 'No release asset files were downloaded.' >&2
             exit 1
           fi
+
+          printf 'Release assets to upload:\\n'
+          printf '  %s\\n' "${assets[@]}"
           gh release upload "$RELEASE_VERSION" "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" --clobber
