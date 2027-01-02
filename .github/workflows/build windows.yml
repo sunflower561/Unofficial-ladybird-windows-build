@@ -318,9 +318,9 @@ jobs:
 
           mapfile -d '' assets < <(find release-assets -type f -print0 | sort -z)
           if (( ${#assets[@]} != 3 )); then
-            printf 'Expected exactly 3 release files (runtime ZIP, symbols ZIP, LGPL sources TAR), found %s.\\n' "${#assets[@]}" >&2
-            printf 'Downloaded files:\\n' >&2
-            printf '  %s\\n' "${assets[@]}" >&2
+            printf 'Expected exactly 3 release files (runtime ZIP, symbols ZIP, LGPL sources TAR), found %s.\n' "${#assets[@]}" >&2
+            printf 'Downloaded files:\n' >&2
+            printf '  %s\n' "${assets[@]}" >&2
             exit 1
           fi
           for asset in "${assets[@]}"; do
@@ -330,7 +330,7 @@ jobs:
             fi
           done
 
-          printf 'Release assets to upload:\\n'
-          printf '  %s\\n' "${assets[@]}"
+          printf 'Release assets to upload:\n'
+          printf '  %s\n' "${assets[@]}"
           gh release upload "$RELEASE_VERSION" "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" --clobber
