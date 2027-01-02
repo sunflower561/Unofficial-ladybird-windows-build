@@ -317,10 +317,18 @@ jobs:
           fi
 
           mapfile -d '' assets < <(find release-assets -type f -print0 | sort -z)
-          if (( ${#assets[@]} == 0 )); then
-            echo 'No release asset files were downloaded.' >&2
+          if (( ${#assets[@]} != 3 )); then
+            printf 'Expected exactly 3 release files (runtime ZIP, symbols ZIP, LGPL sources TAR), found %s.\\n' "${#assets[@]}" >&2
+            printf 'Downloaded files:\\n' >&2
+            printf '  %s\\n' "${assets[@]}" >&2
             exit 1
           fi
+          for asset in "${assets[@]}"; do
+            if [[ ! -s "$asset" ]]; then
+              echo "Release asset is empty: $asset" >&2
+              exit 1
+            fi
+          done
 
           printf 'Release assets to upload:\\n'
           printf '  %s\\n' "${assets[@]}"
