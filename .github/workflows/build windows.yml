@@ -337,8 +337,8 @@ jobs:
             exit 1
           fi
 
-          printf "Validated release files:\\n"
-          printf "  %s\\n" "${assets[@]}"
+          printf 'Validated release files:\n'
+          printf '  %s\n' "${assets[@]}"
 
           release_title="Ladybird Windows x64 $RELEASE_VERSION"
           release_notes="PGO-optimized Ladybird Windows x64 build from upstream commit $SOURCE_REF. Profile generated with the upstream Web Benchmarks workflow."
@@ -355,36 +355,3 @@ jobs:
 
           gh release upload "$RELEASE_VERSION" "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" --clobber
-
-          has_runtime=false
-          has_symbols=false
-          has_sources=false
-          for asset in "${assets[@]}"; do
-            if [[ ! -s "$asset" ]]; then
-              echo "Release asset is empty: $asset" >&2
-              exit 1
-            fi
-            case "$(basename "$asset")" in
-              "ladybird-${RELEASE_VERSION}-Windows-x64.zip") has_runtime=true ;;
-              "ladybird-symbols-${RELEASE_VERSION}-Windows-x64.zip") has_symbols=true ;;
-              "ladybird-${RELEASE_VERSION}-Windows-x86_64-third-party-sources.tar") has_sources=true ;;
-              *) echo "Unexpected release asset: $asset" >&2; exit 1 ;;
-            esac
-          done
-          if [[ "$has_runtime" != true || "$has_symbols" != true || "$has_sources" != true ]]; then
-            echo "One or more required release assets are missing." >&2
-            exit 1
-          fi
-
-          release_title="Ladybird Windows x64 $RELEASE_VERSION"
-          release_notes="PGO-optimized Ladybird Windows x64 build from upstream commit $SOURCE_REF. Profile generated with the upstream Web Benchmarks workflow."
-          if ! gh release view "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$RELEASE_VERSION" \
-              --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" \
-              --title "$release_title" \
-              --notes "$release_notes"
-          else
-            gh release edit "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" \
-              --title "$release_title" --notes "$release_notes"
-          fi
