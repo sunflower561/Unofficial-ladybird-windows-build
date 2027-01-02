@@ -292,6 +292,7 @@ jobs:
           pattern: 'ladybird-*-Windows-x64.zip'
           path: release-assets/packages
           merge-multiple: true
+          skip-decompress: true
 
       - name: Download LGPL third-party sources
         uses: actions/download-artifact@v8.0.2
@@ -299,6 +300,7 @@ jobs:
           pattern: 'ladybird-*-Windows-x86_64-third-party-sources.tar'
           path: release-assets/third-party-sources
           merge-multiple: true
+          skip-decompress: true
 
       - name: Create or update GitHub Release
         env:
