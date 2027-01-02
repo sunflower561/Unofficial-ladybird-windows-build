@@ -308,13 +308,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if ! gh release view "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$RELEASE_VERSION" \
-              --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" \
-              --title "Ladybird Windows x64 $RELEASE_VERSION" \
-              --notes "PGO-optimized Ladybird Windows x64 build from upstream commit $SOURCE_REF. Profile generated with the upstream Web Benchmarks workflow."
-          fi
 
           mapfile -d '' assets < <(find release-assets -type f -print0 | sort -z)
           if (( ${#assets[@]} != 3 )); then
@@ -332,5 +325,13 @@ jobs:
 
           printf 'Release assets to upload:\n'
           printf '  %s\n' "${assets[@]}"
+          if ! gh release view "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$RELEASE_VERSION" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Ladybird Windows x64 $RELEASE_VERSION" \
+              --notes "PGO-optimized Ladybird Windows x64 build from upstream commit $SOURCE_REF. Profile generated with the upstream Web Benchmarks workflow."
+          fi
+
           gh release upload "$RELEASE_VERSION" "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" --clobber
